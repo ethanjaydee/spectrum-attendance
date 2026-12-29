@@ -301,7 +301,7 @@ export function AttendanceList({
         <div className={styles.emptyState}>
           <p className={styles.emptyTitle}>No active session</p>
           <p className={styles.metaText}>
-            Paste a valid MoodleSession cookie in the Session panel to check classes
+            Sign in to SPeCTRUM to check classes
           </p>
         </div>
       ) : courseCount === 0 ? (

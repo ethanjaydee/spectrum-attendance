@@ -38,7 +38,6 @@ import {
   saveAutoAttend,
   saveCourses,
   saveMaya,
-  saveSession,
   saveWebhook,
   startRemoteLogin,
   submitAttendance,
@@ -88,7 +87,6 @@ export function App() {
     checkedAt: null
   });
   const [sessionLoaded, setSessionLoaded] = useState(false);
-  const [manualCookie, setManualCookie] = useState("");
   const [courses, setCourses] = useState<CourseEntry[]>([]);
   const [syncWarnings, setSyncWarnings] = useState<string[]>([]);
   const [filteredOutCourses, setFilteredOutCourses] = useState<CourseEntry[]>([]);
@@ -269,20 +267,6 @@ export function App() {
     setLastCheckedAt(null);
   }
 
-  async function handleSaveSession(moodleSession: string): Promise<boolean> {
-    setSessionBusy(true);
-    setSessionError(null);
-    const res = await saveSession(moodleSession);
-    setSessionBusy(false);
-    if (!res.ok) {
-      if (res.error.code === "UNAUTHORIZED") setAuth({ authRequired: true, authenticated: false });
-      setSessionError(res.error.message);
-      return false;
-    }
-    setSession(res.data);
-    return true;
-  }
-
   async function handleVerifySession(): Promise<void> {
     setSessionBusy(true);
     setSessionError(null);
@@ -295,7 +279,7 @@ export function App() {
     }
     setSession(res.data);
     if (res.data.configured && !res.data.valid) {
-      setSessionError("Stored MoodleSession cookie expired. Paste a fresh value.");
+      setSessionError("Stored SPeCTRUM session expired. Sign in again to reconnect.");
     }
   }
 
@@ -326,14 +310,6 @@ export function App() {
     if (!verified.data.valid) {
       setSessionError("SPeCTRUM session expired. Sign in again to refresh it.");
     }
-  }
-
-  async function handleManualConnect(e: FormEvent): Promise<void> {
-    e.preventDefault();
-    const trimmed = manualCookie.trim();
-    if (!trimmed) return;
-    const saved = await handleSaveSession(trimmed);
-    if (saved) setManualCookie("");
   }
 
   function handleStartLogin(): void {
@@ -810,8 +786,8 @@ export function App() {
   const sessionCardMeta = session.checkedAt
     ? `Verified ${new Date(session.checkedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
     : session.configured && session.valid
-      ? "Cookie saved"
-      : "Paste cookie in Session";
+      ? "Connected"
+      : "Sign in to SPeCTRUM";
 
   return (
     <div ref={shellRef} className={styles.appShell}>
@@ -976,31 +952,6 @@ export function App() {
                   <span>{sessionError}</span>
                 </p>
               )}
-              <details className={styles.connectDetails}>
-                <summary className={styles.connectSummary}>Or paste MoodleSession manually</summary>
-                <form onSubmit={(e) => void handleManualConnect(e)} className={styles.stackForm}>
-                  <label htmlFor="manual-cookie-input" className={styles.fieldLabel}>
-                    MoodleSession cookie
-                  </label>
-                  <input
-                    id="manual-cookie-input"
-                    type="password"
-                    autoComplete="off"
-                    placeholder="Paste MoodleSession value"
-                    value={manualCookie}
-                    onChange={(e) => setManualCookie(e.target.value)}
-                    disabled={sessionBusy}
-                    className={styles.input}
-                  />
-                  <button
-                    type="submit"
-                    disabled={sessionBusy || !manualCookie.trim()}
-                    className={styles.buttonSecondary}
-                  >
-                    {sessionBusy ? "Saving" : "Save session"}
-                  </button>
-                </form>
-              </details>
             </section>
           </div>
         ) : (
@@ -1103,7 +1054,6 @@ export function App() {
                     needsAttention={!sessionReady && Boolean(sessionError)}
                     busy={sessionBusy}
                     error={sessionError}
-                    onSave={handleSaveSession}
                     onVerify={handleVerifySession}
                     onClear={handleClearSession}
                   />
