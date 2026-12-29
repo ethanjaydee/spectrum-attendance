@@ -6,6 +6,81 @@ const HTTP_TIMEOUT_MS = 10_000;
 const CDP_TIMEOUT_MS = 10_000;
 const REMOTE_SESSION_TIMEOUT_MS = 300_000;
 
+const MAYA_EXTRACT_EXPR = `(() => {
+  const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const padTime = (t) => { const [h, m] = t.split(":"); return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0"); };
+  const normOcc = (r) => String(r || "").trim().toUpperCase().replace(/^0+(?=\\d)/, "");
+  const headers = [];
+  for (const el of document.querySelectorAll("th, div, span, td")) {
+    if (el.children.length > 3) continue;
+    const text = (el.textContent || "").replace(/\\s+/g, " ").trim();
+    const m = /\\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\\b/i.exec(text);
+    if (!m || text.length > 24) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    const day = m[1].charAt(0).toUpperCase() + m[1].slice(1, 3).toLowerCase();
+    if (!DAYS.includes(day)) continue;
+    headers.push({ day, centerX: rect.left + rect.width / 2, top: rect.top });
+  }
+  const byDay = new Map();
+  for (const h of headers) {
+    const prev = byDay.get(h.day);
+    if (!prev || h.top < prev.top) byDay.set(h.day, h);
+  }
+  const dayHeaders = [...byDay.values()];
+  const matchDay = (rect, text) => {
+    if (dayHeaders.length >= 2) {
+      const cx = rect.left + rect.width / 2;
+      let best = dayHeaders[0];
+      let bestDist = Math.abs(cx - best.centerX);
+      for (const h of dayHeaders.slice(1)) {
+        const d = Math.abs(cx - h.centerX);
+        if (d < bestDist) { best = h; bestDist = d; }
+      }
+      if (best) return best.day;
+    }
+    const dm = /\\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?\\b/i.exec(text);
+    return dm ? dm[1].charAt(0).toUpperCase() + dm[1].slice(1, 3).toLowerCase() : "Mon";
+  };
+  const codeRe = /Code:\\s*([A-Z]{2,4}\\d{4})/i;
+  const occRe = /Occ(?:urrence)?\\s*[:#-]?\\s*([0-9]+[A-Za-z]?)/i;
+  const timeRe = /(\\d{1,2}:\\d{2})\\s*[-–]\\s*(\\d{1,2}:\\d{2})/;
+  const candidates = [];
+  for (const el of document.querySelectorAll("div, td, li, article, section")) {
+    const text = (el.textContent || "").replace(/\\s+/g, " ").trim();
+    if (text.length > 500 || !codeRe.test(text) || !occRe.test(text)) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    candidates.push(el);
+  }
+  const cards = candidates.filter((el) => !candidates.some((o) => o !== el && el.contains(o)));
+  const seen = new Set();
+  const slots = [];
+  for (const card of cards) {
+    const text = (card.textContent || "").replace(/\\s+/g, " ").trim();
+    const cm = codeRe.exec(text);
+    const om = occRe.exec(text);
+    if (!cm || !om) continue;
+    const courseCode = cm[1].toUpperCase();
+    const occ = normOcc(om[1]);
+    const tm = timeRe.exec(text);
+    const startTime = tm ? padTime(tm[1]) : "08:00";
+    const endTime = tm ? padTime(tm[2]) : "10:00";
+    const day = matchDay(card.getBoundingClientRect(), text);
+    const typeM = /\\b(Lecture|Tutorial|Lab|Practical|Seminar)\\b/i.exec(text);
+    const locM = /(?:Room|Venue|Location)\\s*:\\s*([^,;|\\n]{2,40})/i.exec(text);
+    const id = courseCode + "|" + occ + "|" + day + "|" + startTime + "|" + endTime;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    slots.push({
+      id, courseCode, occ, day, startTime, endTime,
+      activityType: typeM ? typeM[1] : undefined,
+      location: locM ? locM[1].trim() : undefined
+    });
+  }
+  return slots;
+})()`;
+
 export function validateSteelSessionId(raw: unknown): string {
   const id = typeof raw === "string" ? raw.trim() : "";
   if (!SESSION_ID_RE.test(id)) {
@@ -242,6 +317,64 @@ export function createSteelClient(deps: { fetchImpl?: typeof fetch; WebSocketImp
       );
 
       return { active: true, moodleSession: match?.value ?? null };
+    },
+
+    async readMayaSlots(
+      apiKey: string,
+      rawSessionId: string
+    ): Promise<{ active: boolean; slots: unknown[] }> {
+      const sessionId = validateSteelSessionId(rawSessionId);
+      let res: Response;
+      try {
+        res = await fetchImpl(`${STEEL_API_ORIGIN}/v1/sessions/${sessionId}`, {
+          method: "GET",
+          headers: { "Steel-Api-Key": apiKey },
+          signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Network error";
+        throw new AppError("UPSTREAM_ERROR", `Steel session lookup failed: ${msg}`, 502);
+      }
+
+      if (res.status === 404) {
+        return { active: false, slots: [] };
+      }
+      if (!res.ok) {
+        throw new AppError("UPSTREAM_ERROR", `Steel returned HTTP ${res.status}`, 502);
+      }
+
+      const data = (await res.json()) as SteelSessionPayload;
+      if (data.status === "released" || data.status === "failed" || !data.websocketUrl) {
+        return { active: false, slots: [] };
+      }
+
+      const slots = await runCdpCommands(
+        appendApiKey(data.websocketUrl, apiKey),
+        WebSocketImpl,
+        async (send) => {
+          const targetsRes = await send("Target.getTargets");
+          const targetInfos = Array.isArray(targetsRes.targetInfos)
+            ? (targetsRes.targetInfos as Array<{ targetId?: string; type?: string }>)
+            : [];
+          const pageTarget = targetInfos.find((t) => t.type === "page" && t.targetId);
+          if (!pageTarget?.targetId) return [];
+          const attached = await send("Target.attachToTarget", {
+            targetId: pageTarget.targetId,
+            flatten: true
+          });
+          const targetSessionId = typeof attached.sessionId === "string" ? attached.sessionId : undefined;
+          if (!targetSessionId) return [];
+          const evalRes = await send(
+            "Runtime.evaluate",
+            { expression: MAYA_EXTRACT_EXPR, returnByValue: true },
+            targetSessionId
+          );
+          const resultObj = evalRes.result as { value?: unknown } | undefined;
+          return Array.isArray(resultObj?.value) ? resultObj.value : [];
+        }
+      );
+
+      return { active: true, slots };
     },
 
     async releaseSession(apiKey: string, rawSessionId: string): Promise<void> {

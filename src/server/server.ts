@@ -20,6 +20,7 @@ import type {
   RemoteLoginPollResponse,
   RemoteLoginStartResponse,
   RemoteLoginStatus,
+  RemoteMayaPollResponse,
   SessionStatus,
   SubmitAttendanceRequest,
   SubmitAttendanceResponse,
@@ -935,8 +936,44 @@ export function createRequestHandler(options: ServerOptions = {}) {
             503
           );
         }
-        const started = await steel.startSession(apiKey, "https://spectrum.um.edu.my/my/");
+        const body = (await readJsonBody(req).catch(() => ({}))) as { target?: unknown };
+        const initialUrl =
+          body?.target === "maya" ? "https://maya.um.edu.my/" : "https://spectrum.um.edu.my/my/";
+        const started = await steel.startSession(apiKey, initialUrl);
         sendOk<RemoteLoginStartResponse>(res, started);
+        return;
+      }
+
+      if (pathname === "/api/remote-login/maya-poll" && method === "POST") {
+        const apiKey = process.env.STEEL_API_KEY?.trim() ?? "";
+        if (!apiKey) {
+          throw new AppError(
+            "VALIDATION_ERROR",
+            "Remote sign-in is not configured (missing STEEL_API_KEY)",
+            503
+          );
+        }
+        const body = (await readJsonBody(req)) as { sessionId?: unknown };
+        const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+        const { active, slots } = await steel.readMayaSlots(apiKey, sessionId);
+        if (!active) {
+          sendOk<RemoteMayaPollResponse>(res, { status: "expired" });
+          return;
+        }
+        if (slots.length > 0) {
+          const validated = validateMayaSlots(slots);
+          if (validated.length > 0) {
+            const timetable: MayaTimetable = {
+              slots: validated,
+              syncedAt: new Date().toISOString()
+            };
+            await store.writeMaya(timetable);
+            await steel.releaseSession(apiKey, sessionId).catch(() => undefined);
+            sendOk<RemoteMayaPollResponse>(res, { status: "connected", timetable });
+            return;
+          }
+        }
+        sendOk<RemoteMayaPollResponse>(res, { status: "pending" });
         return;
       }
 

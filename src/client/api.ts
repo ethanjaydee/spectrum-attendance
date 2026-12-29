@@ -10,6 +10,7 @@ import type {
   RemoteLoginPollResponse,
   RemoteLoginStartResponse,
   RemoteLoginStatus,
+  RemoteMayaPollResponse,
   SessionStatus,
   SubmitAttendanceRequest,
   SubmitAttendanceResponse,
@@ -158,12 +159,24 @@ export function getRemoteLoginStatus(): Promise<ApiResponse<RemoteLoginStatus>> 
   return request<RemoteLoginStatus>("/api/remote-login/status");
 }
 
-export function startRemoteLogin(): Promise<ApiResponse<RemoteLoginStartResponse>> {
-  return request<RemoteLoginStartResponse>("/api/remote-login/start", { method: "POST" });
+export function startRemoteLogin(
+  target: "spectrum" | "maya" = "spectrum"
+): Promise<ApiResponse<RemoteLoginStartResponse>> {
+  return request<RemoteLoginStartResponse>("/api/remote-login/start", {
+    method: "POST",
+    body: JSON.stringify({ target })
+  });
 }
 
 export function pollRemoteLogin(sessionId: string): Promise<ApiResponse<RemoteLoginPollResponse>> {
   return request<RemoteLoginPollResponse>("/api/remote-login/poll", {
+    method: "POST",
+    body: JSON.stringify({ sessionId })
+  });
+}
+
+export function pollRemoteMaya(sessionId: string): Promise<ApiResponse<RemoteMayaPollResponse>> {
+  return request<RemoteMayaPollResponse>("/api/remote-login/maya-poll", {
     method: "POST",
     body: JSON.stringify({ sessionId })
   });

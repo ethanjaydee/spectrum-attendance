@@ -14,17 +14,23 @@ function getTodayShort(): DayOfWeek {
 interface TimetablePanelProps {
   timetable: MayaTimetable;
   busy: boolean;
+  remoteLoginAvailable?: boolean;
+  remoteBusy?: boolean;
   error: string | null;
   onSaveSlots: (slots: MayaTimetableSlot[]) => Promise<boolean>;
   onClear: () => Promise<void>;
+  onSyncFromMaya?: () => Promise<void>;
 }
 
 export function TimetablePanel({
   timetable,
   busy,
+  remoteLoginAvailable = false,
+  remoteBusy = false,
   error,
   onSaveSlots,
-  onClear
+  onClear,
+  onSyncFromMaya
 }: TimetablePanelProps) {
   const [courseCode, setCourseCode] = useState("");
   const [occ, setOcc] = useState("");
@@ -87,6 +93,21 @@ export function TimetablePanel({
           </p>
         </div>
         <div className={styles.buttonGroup}>
+          {onSyncFromMaya && (
+            <button
+              type="button"
+              disabled={busy || remoteBusy || !remoteLoginAvailable}
+              onClick={() => void onSyncFromMaya()}
+              className={styles.buttonPrimary}
+              title={
+                remoteLoginAvailable
+                  ? "Open MAYA in the built-in browser to sync your timetable"
+                  : "Set STEEL_API_KEY in Vercel environment variables to enable in-app MAYA sync"
+              }
+            >
+              {remoteBusy ? "Starting browser..." : "Sync from MAYA"}
+            </button>
+          )}
           {timetable.slots.length > 0 && (
             <button
               type="button"

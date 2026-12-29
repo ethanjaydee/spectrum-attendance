@@ -29,6 +29,7 @@ import {
   login,
   logout,
   pollRemoteLogin,
+  pollRemoteMaya,
   runAutoAttend,
   runNotifyCheck,
   saveAutoAttend,
@@ -66,7 +67,9 @@ export function App() {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const [waitingForLogin, setWaitingForLogin] = useState(false);
   const [remoteLoginAvailable, setRemoteLoginAvailable] = useState(false);
-  const [remoteSession, setRemoteSession] = useState<RemoteLoginStartResponse | null>(null);
+  const [remoteSession, setRemoteSession] = useState<
+    (RemoteLoginStartResponse & { target: "spectrum" | "maya" }) | null
+  >(null);
   const [remoteBusy, setRemoteBusy] = useState(false);
   const [auth, setAuth] = useState<AuthStatus>({ authRequired: false, authenticated: true });
   const [authLoaded, setAuthLoaded] = useState(false);
@@ -317,17 +320,19 @@ export function App() {
     setWaitingForLogin(true);
   }
 
-  async function handleStartRemoteLogin(): Promise<void> {
+  async function handleStartRemoteLogin(target: "spectrum" | "maya" = "spectrum"): Promise<void> {
     setRemoteBusy(true);
-    setSessionError(null);
-    const res = await startRemoteLogin();
+    if (target === "maya") setMayaError(null);
+    else setSessionError(null);
+    const res = await startRemoteLogin(target);
     setRemoteBusy(false);
     if (!res.ok) {
       if (res.error.code === "UNAUTHORIZED") setAuth({ authRequired: true, authenticated: false });
-      setSessionError(res.error.message);
+      if (target === "maya") setMayaError(res.error.message);
+      else setSessionError(res.error.message);
       return;
     }
-    setRemoteSession(res.data);
+    setRemoteSession({ ...res.data, target });
   }
 
   async function handleCancelRemoteLogin(): Promise<void> {
@@ -664,6 +669,27 @@ export function App() {
     let cancelled = false;
     const timer = window.setInterval(() => {
       void (async () => {
+        if (remoteSession.target === "maya") {
+          const res = await pollRemoteMaya(remoteSession.sessionId);
+          if (cancelled) return;
+          if (!res.ok) {
+            if (res.error.code === "UNAUTHORIZED") {
+              setAuth({ authRequired: true, authenticated: false });
+              setRemoteSession(null);
+            }
+            return;
+          }
+          if (res.data.status === "connected" && res.data.timetable) {
+            setRemoteSession(null);
+            setMaya(res.data.timetable);
+            setMayaError(null);
+          } else if (res.data.status === "expired") {
+            setRemoteSession(null);
+            setMayaError("Remote browser session timed out. Click Sync from MAYA to try again.");
+          }
+          return;
+        }
+
         const res = await pollRemoteLogin(remoteSession.sessionId);
         if (cancelled) return;
         if (!res.ok) {
@@ -836,7 +862,7 @@ export function App() {
                   <button
                     type="button"
                     disabled={remoteBusy || Boolean(remoteSession)}
-                    onClick={() => void handleStartRemoteLogin()}
+                    onClick={() => void handleStartRemoteLogin("spectrum")}
                     className={styles.buttonPrimary}
                   >
                     {remoteBusy ? "Starting browser..." : "Sign in to SPeCTRUM"}
@@ -1049,9 +1075,12 @@ export function App() {
               <TimetablePanel
                 timetable={maya}
                 busy={mayaBusy}
+                remoteLoginAvailable={remoteLoginAvailable}
+                remoteBusy={remoteBusy}
                 error={mayaError}
                 onSaveSlots={handleSaveMayaSlots}
                 onClear={handleClearMaya}
+                onSyncFromMaya={() => handleStartRemoteLogin("maya")}
               />
             ) : activeTab === "tasks" ? (
               <TasksPanel
@@ -1081,10 +1110,12 @@ export function App() {
             <div className={styles.remoteModalHeader}>
               <div>
                 <h2 id="remote-login-title" className={styles.panelTitle}>
-                  Sign in to SPeCTRUM
+                  {remoteSession.target === "maya" ? "Sync MAYA Timetable" : "Sign in to SPeCTRUM"}
                 </h2>
                 <p className={styles.metaText}>
-                  Sign in with Microsoft 365 &amp; MFA — this window closes automatically once connected.
+                  {remoteSession.target === "maya"
+                    ? "Sign in to MAYA and open your Timetable page — this window closes automatically once your classes are read."
+                    : "Sign in with Microsoft 365 & MFA — this window closes automatically once connected."}
                 </p>
               </div>
               <button

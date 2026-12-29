@@ -22,6 +22,7 @@ describe("local proxy server", () => {
   let steelMock: {
     startSession: ReturnType<typeof vi.fn<SteelClient["startSession"]>>;
     readSpectrumCookie: ReturnType<typeof vi.fn<SteelClient["readSpectrumCookie"]>>;
+    readMayaSlots: ReturnType<typeof vi.fn<SteelClient["readMayaSlots"]>>;
     releaseSession: ReturnType<typeof vi.fn<SteelClient["releaseSession"]>>;
   };
 
@@ -37,6 +38,7 @@ describe("local proxy server", () => {
     steelMock = {
       startSession: vi.fn<SteelClient["startSession"]>(),
       readSpectrumCookie: vi.fn<SteelClient["readSpectrumCookie"]>(),
+      readMayaSlots: vi.fn<SteelClient["readMayaSlots"]>(),
       releaseSession: vi.fn<SteelClient["releaseSession"]>().mockResolvedValue(undefined)
     };
     const client = createSpectrumClient(fetchMock);
@@ -1049,5 +1051,54 @@ describe("local proxy server", () => {
     expect(cancel.status).toBe(200);
     expect(await cancel.json()).toMatchObject({ ok: true, data: { released: true } });
     expect(steelMock.releaseSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("handles Steel remote MAYA start and maya-poll saving slots and releasing session", async () => {
+    process.env.STEEL_API_KEY = "steel-test-key";
+    steelMock.startSession.mockResolvedValueOnce({
+      sessionId: "maya_12345678",
+      liveViewUrl: "https://api.steel.dev/v1/sessions/maya_12345678/player"
+    });
+    const started = await fetch(`${baseUrl}/api/remote-login/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "maya" })
+    });
+    expect(started.status).toBe(200);
+    expect(steelMock.startSession).toHaveBeenCalledWith("steel-test-key", "https://maya.um.edu.my/");
+
+    steelMock.readMayaSlots.mockResolvedValueOnce({ active: true, slots: [] });
+    const pending = await fetch(`${baseUrl}/api/remote-login/maya-poll`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "maya_12345678" })
+    });
+    expect(await pending.json()).toMatchObject({ ok: true, data: { status: "pending" } });
+    expect(steelMock.releaseSession).not.toHaveBeenCalled();
+
+    steelMock.readMayaSlots.mockResolvedValueOnce({
+      active: true,
+      slots: [
+        { courseCode: "wix1002", occ: "04", day: "Tue", startTime: "08:00", endTime: "11:00" }
+      ]
+    });
+    const connected = await fetch(`${baseUrl}/api/remote-login/maya-poll`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "maya_12345678" })
+    });
+    expect(connected.status).toBe(200);
+    expect(await connected.json()).toMatchObject({
+      ok: true,
+      data: {
+        status: "connected",
+        timetable: {
+          slots: [{ courseCode: "WIX1002", occ: "4", day: "Tue", startTime: "08:00", endTime: "11:00" }]
+        }
+      }
+    });
+    expect(steelMock.releaseSession).toHaveBeenCalledWith("steel-test-key", "maya_12345678");
+    const store = createStore(tmpDir);
+    expect((await store.readMaya()).slots).toHaveLength(1);
   });
 });

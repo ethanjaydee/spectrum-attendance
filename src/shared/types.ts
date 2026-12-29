@@ -160,3 +160,8 @@ export interface RemoteLoginPollResponse {
   status: "pending" | "connected" | "expired";
   session?: SessionStatus;
 }
+
+export interface RemoteMayaPollResponse {
+  status: "pending" | "connected" | "expired";
+  timetable?: MayaTimetable;
+}
