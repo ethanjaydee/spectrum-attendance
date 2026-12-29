@@ -1,0 +1,333 @@
+// shortcut: provisional Moodle 4.x mod_attendance selectors, update after live spectrum.um.edu.my HTML capture
+import * as cheerio from "cheerio";
+import type { ApiErrorCode, AttendanceStatusOption, CourseEntry } from "../shared/types.js";
+
+export const SPECTRUM_ORIGIN = "https://spectrum.um.edu.my";
+
+export class AppError extends Error {
+  constructor(
+    public readonly code: ApiErrorCode,
+    message: string,
+    public readonly statusCode = 400,
+    public readonly detail?: string
+  ) {
+    super(message);
+    this.name = "AppError";
+  }
+}
+
+export function extractSesskey(html: string): { sesskey: string; authenticated: boolean } {
+  const $ = cheerio.load(html);
+  const isLoginForm =
+    $('form#login, form[action*="login/index.php"], input[name="password"]').length > 0 &&
+    $('a[href*="logout.php"], [data-userid], .usermenu').length === 0;
+
+  if (isLoginForm) {
+    return { sesskey: "", authenticated: false };
+  }
+
+  const jsonMatch = html.match(/"sesskey"\s*:\s*"([A-Za-z0-9]+)"/);
+  const inputVal = $('input[name="sesskey"]').first().attr("value")?.trim();
+  const hrefMatch = $('a[href*="sesskey="]').first().attr("href")?.match(/[?&]sesskey=([A-Za-z0-9]+)/);
+  const sesskey = jsonMatch?.[1] ?? inputVal ?? hrefMatch?.[1] ?? "";
+
+  const hasAuthMarker =
+    Boolean(sesskey) &&
+    ($('a[href*="logout.php"]').length > 0 ||
+      $('.usermenu').length > 0 ||
+      /M\.cfg\s*=/.test(html) ||
+      $('form[action*="attendance.php"]').length > 0);
+
+  return { sesskey, authenticated: hasAuthMarker };
+}
+
+function normalizeCourseUrl(rawHref: string): string | null {
+  try {
+    const resolved = new URL(rawHref, SPECTRUM_ORIGIN);
+    if (resolved.origin !== SPECTRUM_ORIGIN || resolved.pathname !== "/course/view.php") {
+      return null;
+    }
+    const id = resolved.searchParams.get("id");
+    if (!id || !/^\d+$/.test(id)) {
+      return null;
+    }
+    return `${SPECTRUM_ORIGIN}/course/view.php?id=${id}`;
+  } catch {
+    return null;
+  }
+}
+
+export function parseEnrolledCourses(
+  htmlOrAjaxJson: string
+): Array<{ courseName: string; courseUrl: string }> {
+  const seen = new Set<string>();
+  const results: Array<{ courseName: string; courseUrl: string }> = [];
+
+  const pushCourse = (name: string, rawUrl: string) => {
+    const courseUrl = normalizeCourseUrl(rawUrl);
+    const courseName = name.replace(/\s+/g, " ").trim();
+    if (!courseUrl || !courseName || seen.has(courseUrl)) {
+      return;
+    }
+    seen.add(courseUrl);
+    results.push({ courseName, courseUrl });
+  };
+
+  const trimmed = htmlOrAjaxJson.trim();
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    try {
+      const payload = JSON.parse(trimmed) as unknown;
+      const items = Array.isArray(payload) ? payload : [payload];
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        const record = item as {
+          error?: boolean;
+          data?: { courses?: Array<{ fullname?: string; shortname?: string; viewurl?: string; id?: number }> };
+        };
+        if (record.error) continue;
+        for (const course of record.data?.courses ?? []) {
+          const url =
+            course.viewurl ?? (course.id ? `${SPECTRUM_ORIGIN}/course/view.php?id=${course.id}` : "");
+          const name = course.fullname ?? course.shortname ?? "";
+          if (url && name) {
+            pushCourse(name, url);
+          }
+        }
+      }
+      return results;
+    } catch {
+      throw new AppError("PARSE_ERROR", "Failed to parse enrolled courses JSON from SPeCTRUM", 502);
+    }
+  }
+
+  const $ = cheerio.load(htmlOrAjaxJson);
+  $('a[href*="/course/view.php?id="]').each((_, el) => {
+    const href = $(el).attr("href") ?? "";
+    const text = $(el).find(".coursename, .multiline").first().text() || $(el).text();
+    const cleaned = text.replace(/^Course name\s*/i, "").trim();
+    pushCourse(cleaned, href);
+  });
+
+  return results;
+}
+
+export function parseCourseAttendanceLinks(
+  courseHtml: string,
+  courseMeta: { courseName: string; courseUrl: string }
+): CourseEntry[] {
+  const $ = cheerio.load(courseHtml);
+  const seen = new Set<string>();
+  const entries: CourseEntry[] = [];
+  const now = new Date().toISOString();
+
+  $('a[href*="/mod/attendance/view.php"]').each((_, el) => {
+    const href = $(el).attr("href");
+    if (!href) return;
+    let resolved: URL;
+    try {
+      resolved = new URL(href, courseMeta.courseUrl);
+    } catch {
+      return;
+    }
+    if (resolved.origin !== SPECTRUM_ORIGIN || resolved.pathname !== "/mod/attendance/view.php") {
+      return;
+    }
+    const cmid = resolved.searchParams.get("id");
+    if (!cmid || !/^\d+$/.test(cmid)) return;
+    const attendanceUrl = `${SPECTRUM_ORIGIN}/mod/attendance/view.php?id=${cmid}`;
+    if (seen.has(attendanceUrl)) return;
+    seen.add(attendanceUrl);
+
+    const activityName = $(el).find(".instancename").first().clone().children(".accesshide").remove().end().text().trim()
+      || $(el).text().replace(/\s+/g, " ").trim();
+    const label =
+      activityName && activityName.toLowerCase() !== "attendance"
+        ? `${courseMeta.courseName} — ${activityName}`
+        : courseMeta.courseName;
+
+    entries.push({
+      id: `mod-${cmid}`,
+      courseName: label,
+      courseUrl: courseMeta.courseUrl,
+      attendanceUrl,
+      source: "synced",
+      lastSyncedAt: now
+    });
+  });
+
+  return entries;
+}
+
+export function parseAttendanceTable(
+  attendanceHtml: string,
+  baseUrl: string
+): Array<{ sessionId: string; submitUrl: string; description: string; dateLabel: string }> {
+  const $ = cheerio.load(attendanceHtml);
+  const sessions: Array<{ sessionId: string; submitUrl: string; description: string; dateLabel: string }> = [];
+  const seen = new Set<string>();
+
+  $("table tr").each((_, row) => {
+    const submitLink = $(row).find('a[href*="attendance.php"]').filter((__, a) => {
+      const href = $(a).attr("href") ?? "";
+      return href.includes("sessid=");
+    }).first();
+
+    if (submitLink.length === 0) return;
+
+    const rawHref = submitLink.attr("href");
+    if (!rawHref) return;
+
+    let resolved: URL;
+    try {
+      resolved = new URL(rawHref, baseUrl);
+    } catch {
+      return;
+    }
+    if (resolved.origin !== SPECTRUM_ORIGIN || !resolved.pathname.startsWith("/mod/attendance/")) {
+      return;
+    }
+    const sessionId = resolved.searchParams.get("sessid") ?? "";
+    if (!sessionId || seen.has(resolved.href)) return;
+    seen.add(resolved.href);
+
+    const cells = $(row).find("td");
+    const dateLabel = cells.eq(0).text().replace(/\s+/g, " ").trim() || "Current session";
+    const description = cells.eq(1).text().replace(/\s+/g, " ").trim() || "Attendance session";
+
+    sessions.push({
+      sessionId,
+      submitUrl: resolved.href,
+      description,
+      dateLabel
+    });
+  });
+
+  return sessions;
+}
+
+export interface ParsedSubmissionForm {
+  actionUrl: string;
+  hiddenFields: Record<string, string>;
+  statusOptions: AttendanceStatusOption[];
+  requiresPassword: boolean;
+}
+
+export function parseSubmissionForm(formHtml: string, submitUrl: string): ParsedSubmissionForm {
+  const $ = cheerio.load(formHtml);
+  const form = $('form:has(input[name="status"]), form[action*="attendance.php"]').first();
+  if (form.length === 0) {
+    throw new AppError(
+      "PARSE_ERROR",
+      "Could not find the student attendance submission form on SPeCTRUM",
+      502
+    );
+  }
+
+  const rawAction = form.attr("action") || submitUrl;
+  let actionUrl: string;
+  try {
+    const resolved = new URL(rawAction, submitUrl);
+    if (resolved.origin !== SPECTRUM_ORIGIN || !resolved.pathname.startsWith("/mod/attendance/")) {
+      throw new Error("Invalid form action origin");
+    }
+    actionUrl = resolved.href;
+  } catch {
+    throw new AppError("PARSE_ERROR", "Attendance form action URL is invalid or unexpected", 502);
+  }
+
+  const hiddenFields: Record<string, string> = {};
+  form.find('input[type="hidden"][name]').each((_, el) => {
+    const name = $(el).attr("name");
+    if (!name) return;
+    hiddenFields[name] = $(el).attr("value") ?? "";
+  });
+
+  const submitButton = form.find('input[type="submit"][name], button[type="submit"][name]').first();
+  const submitBtnName = submitButton.attr("name");
+  if (submitBtnName) {
+    hiddenFields[submitBtnName] = submitButton.attr("value") ?? "Save changes";
+  }
+
+  const statusOptions: AttendanceStatusOption[] = [];
+  form.find('input[type="radio"][name="status"]').each((_, el) => {
+    const id = $(el).attr("value")?.trim();
+    if (!id) return;
+    const inputId = $(el).attr("id");
+    const explicitLabel = inputId ? form.find(`label[for="${inputId}"]`).text() : "";
+    const parentLabel = $(el).closest("label").text();
+    const label = (explicitLabel || parentLabel || $(el).parent().text())
+      .replace(/\s+/g, " ")
+      .trim();
+    statusOptions.push({ id, label: label || `Status ${id}` });
+  });
+
+  if (statusOptions.length === 0) {
+    throw new AppError("PARSE_ERROR", "No attendance status options found on submission form", 502);
+  }
+
+  if (!hiddenFields.sesskey) {
+    const fallbackKey = extractSesskey(formHtml).sesskey;
+    if (!fallbackKey) {
+      throw new AppError("PARSE_ERROR", "Missing Moodle sesskey on attendance submission form", 502);
+    }
+    hiddenFields.sesskey = fallbackKey;
+  }
+
+  const requiresPassword = form.find('input[name="studentpassword"]').length > 0;
+
+  return { actionUrl, hiddenFields, statusOptions, requiresPassword };
+}
+
+export function parseSubmissionResult(resultHtml: string): {
+  submitted: boolean;
+  recordedStatus?: string;
+  errorMessage?: string;
+} {
+  const $ = cheerio.load(resultHtml);
+
+  const errorSelectors = [
+    "#id_error_studentpassword",
+    ".invalid-feedback",
+    ".form-control-feedback.invalid-feedback",
+    ".alert-danger",
+    ".alert-error",
+    ".error"
+  ];
+  for (const selector of errorSelectors) {
+    const text = $(selector)
+      .toArray()
+      .map((el) => $(el).text().replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .join(" ");
+    if (text) {
+      return { submitted: false, errorMessage: text };
+    }
+  }
+
+  const successBanner = $(".alert-success, .notifysuccess")
+    .first()
+    .text()
+    .replace(/\s+/g, " ")
+    .trim();
+  if (successBanner) {
+    return { submitted: true, recordedStatus: successBanner };
+  }
+
+  const bodyText = $("body").text().replace(/\s+/g, " ");
+  if (/your attendance in this session has been recorded/i.test(bodyText)) {
+    return { submitted: true, recordedStatus: "Your attendance in this session has been recorded." };
+  }
+
+  const selfRecordedCell = $("table td")
+    .toArray()
+    .map((el) => $(el).text().replace(/\s+/g, " ").trim())
+    .find((t) => /self-recorded/i.test(t));
+  if (selfRecordedCell) {
+    return { submitted: true, recordedStatus: selfRecordedCell };
+  }
+
+  return {
+    submitted: false,
+    errorMessage: "Could not confirm attendance submission from SPeCTRUM response"
+  };
+}

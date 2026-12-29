@@ -1,0 +1,835 @@
+import crypto from "node:crypto";
+import http from "node:http";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type {
+  ApiResponse,
+  AttendanceCheckResponse,
+  AuthStatus,
+  CourseAttendanceResult,
+  CourseEntry,
+  NotifyCheckResponse,
+  OpenSession,
+  SessionStatus,
+  SubmitAttendanceRequest,
+  SubmitAttendanceResponse,
+  SyncCoursesResponse,
+  WebhookStatus
+} from "../shared/types.js";
+import {
+  formatOpenSessionsEmbed,
+  maskWebhookUrl,
+  sendDiscordWebhook,
+  validateDiscordWebhookUrl
+} from "./discord.js";
+import {
+  AppError,
+  parseAttendanceTable,
+  parseCourseAttendanceLinks,
+  parseEnrolledCourses,
+  parseSubmissionForm,
+  parseSubmissionResult
+} from "./parser.js";
+import {
+  createSpectrumClient,
+  mapWithConcurrency,
+  validateSpectrumUrl,
+  type SpectrumClient
+} from "./spectrumClient.js";
+import { createStore } from "./store.js";
+
+const MAX_BODY_BYTES = 64 * 1024;
+const UPSTREAM_CONCURRENCY = 3;
+const AUTH_COOKIE_NAME = "spectrum_desk_auth";
+const AUTH_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+const EXPIRY_ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const NOTIFY_DEDUP_MS = 24 * 60 * 60 * 1000;
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon"
+};
+
+function safeEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash("sha256").update(a, "utf8").digest();
+  const hashB = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function getHostname(raw: string, isOrigin: boolean): string | null {
+  try {
+    const parsed = new URL(isOrigin ? raw : `http://${raw}`);
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isLocalHostname(hostname: string): boolean {
+  return hostname === "127.0.0.1" || hostname === "localhost";
+}
+
+function isAllowedRequestHost(req: http.IncomingMessage, isVercel: boolean): boolean {
+  const hostHeader = req.headers.host;
+  if (!hostHeader) return false;
+  const hostName = getHostname(hostHeader, false);
+  if (!hostName) return false;
+
+  if (!isVercel) {
+    if (!isLocalHostname(hostName)) return false;
+    const origin = req.headers.origin;
+    if (origin) {
+      const originHost = getHostname(origin, true);
+      if (!originHost || !isLocalHostname(originHost)) return false;
+    }
+    return true;
+  }
+
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  const originHost = getHostname(origin, true);
+  if (!originHost) return false;
+
+  const configuredOrigin = process.env.APP_ORIGIN;
+  if (configuredOrigin) {
+    const allowedHost = getHostname(configuredOrigin, true);
+    if (allowedHost && originHost === allowedHost) return true;
+  }
+  return originHost === hostName;
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    cookies[key] = decodeURIComponent(val);
+  }
+  return cookies;
+}
+
+function signAuthToken(secret: string): string {
+  const expiresAt = Date.now() + AUTH_MAX_AGE_SECONDS * 1000;
+  const nonce = crypto.randomBytes(12).toString("base64url");
+  const payload = `${expiresAt}.${nonce}`;
+  const sig = crypto.createHmac("sha256", secret).update(payload, "utf8").digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifyAuthToken(token: string | undefined, secret: string): boolean {
+  if (!token) return false;
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return false;
+  const expiresAt = Number(parts[0]);
+  if (!Number.isFinite(expiresAt) || expiresAt < Date.now()) return false;
+  const payload = `${parts[0]}.${parts[1]}`;
+  const expectedSig = crypto.createHmac("sha256", secret).update(payload, "utf8").digest("base64url");
+  return safeEqual(parts[2], expectedSig);
+}
+
+function sendJson<T>(
+  res: http.ServerResponse,
+  statusCode: number,
+  body: ApiResponse<T>,
+  extraHeaders: Record<string, string> = {}
+): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    ...extraHeaders
+  });
+  res.end(payload);
+}
+
+function sendOk<T>(
+  res: http.ServerResponse,
+  data: T,
+  statusCode = 200,
+  extraHeaders?: Record<string, string>
+): void {
+  sendJson(res, statusCode, { ok: true, data }, extraHeaders);
+}
+
+function sendError(res: http.ServerResponse, err: unknown): void {
+  if (err instanceof AppError) {
+    sendJson(res, err.statusCode, {
+      ok: false,
+      error: { code: err.code, message: err.message, detail: err.detail }
+    });
+    return;
+  }
+  const message = err instanceof Error ? err.message : "Internal server error";
+  sendJson(res, 500, {
+    ok: false,
+    error: { code: "UPSTREAM_ERROR", message }
+  });
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  const preParsed = (req as http.IncomingMessage & { body?: unknown }).body;
+  if (preParsed !== undefined) {
+    if (typeof preParsed === "string") {
+      if (Buffer.byteLength(preParsed, "utf8") > MAX_BODY_BYTES) {
+        throw new AppError("VALIDATION_ERROR", "Request body exceeds 64 KB limit", 413);
+      }
+      return preParsed.trim() ? (JSON.parse(preParsed) as unknown) : {};
+    }
+    return preParsed;
+  }
+
+  const chunks: Buffer[] = [];
+  let total = 0;
+
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_BODY_BYTES) {
+      throw new AppError("VALIDATION_ERROR", "Request body exceeds 64 KB limit", 413);
+    }
+    chunks.push(buf);
+  }
+
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new AppError("VALIDATION_ERROR", "Request body must be valid JSON", 400);
+  }
+}
+
+function requireToken(token: string | null): string {
+  if (!token) {
+    throw new AppError("SESSION_MISSING", "No MoodleSession cookie is configured", 401);
+  }
+  return token;
+}
+
+function validateCourseEntries(raw: unknown): CourseEntry[] {
+  if (!Array.isArray(raw)) {
+    throw new AppError("VALIDATION_ERROR", "courses must be an array", 400);
+  }
+  const seen = new Set<string>();
+  const validated: CourseEntry[] = [];
+
+  for (const item of raw) {
+    if (!item || typeof item !== "object") {
+      throw new AppError("VALIDATION_ERROR", "Each course entry must be an object", 400);
+    }
+    const entry = item as Partial<CourseEntry>;
+    const courseName = typeof entry.courseName === "string" ? entry.courseName.trim() : "";
+    const attendanceUrlRaw = typeof entry.attendanceUrl === "string" ? entry.attendanceUrl.trim() : "";
+    if (!courseName || !attendanceUrlRaw) {
+      throw new AppError("VALIDATION_ERROR", "Each course needs a courseName and attendanceUrl", 400);
+    }
+    const parsedAttendance = validateSpectrumUrl(attendanceUrlRaw, ["/mod/attendance/view.php"]);
+    const cmid = parsedAttendance.searchParams.get("id");
+    const attendanceUrl = parsedAttendance.href;
+    if (seen.has(attendanceUrl)) continue;
+    seen.add(attendanceUrl);
+
+    let courseUrl: string | undefined;
+    if (typeof entry.courseUrl === "string" && entry.courseUrl.trim()) {
+      courseUrl = validateSpectrumUrl(entry.courseUrl.trim(), ["/course/"]).href;
+    }
+
+    validated.push({
+      id: typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : cmid ? `mod-${cmid}` : attendanceUrl,
+      courseName,
+      courseUrl,
+      attendanceUrl,
+      source: entry.source === "synced" ? "synced" : "manual",
+      lastSyncedAt: typeof entry.lastSyncedAt === "string" ? entry.lastSyncedAt : undefined
+    });
+  }
+
+  return validated;
+}
+
+async function serveStatic(
+  res: http.ServerResponse,
+  clientDistDir: string,
+  pathname: string
+): Promise<boolean> {
+  try {
+    const resolvedRoot = path.resolve(clientDistDir);
+    const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+    let targetPath = path.resolve(resolvedRoot, relative);
+    if (!targetPath.startsWith(resolvedRoot + path.sep) && targetPath !== resolvedRoot) {
+      res.writeHead(403);
+      res.end("Forbidden");
+      return true;
+    }
+
+    let stat = await fs.stat(targetPath).catch(() => null);
+    if (!stat || stat.isDirectory()) {
+      targetPath = path.join(resolvedRoot, "index.html");
+      stat = await fs.stat(targetPath).catch(() => null);
+      if (!stat) return false;
+    }
+
+    const ext = path.extname(targetPath);
+    const content = await fs.readFile(targetPath);
+    res.writeHead(200, {
+      "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer"
+    });
+    res.end(content);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface ServerOptions {
+  dataDir?: string;
+  spectrumClient?: SpectrumClient;
+  clientDistDir?: string;
+  webhookFetch?: typeof fetch;
+}
+
+export function createRequestHandler(options: ServerOptions = {}) {
+  const store = createStore(options.dataDir);
+  const spectrum = options.spectrumClient ?? createSpectrumClient();
+  const webhookFetch = options.webhookFetch ?? fetch;
+  const clientDistDir = options.clientDistDir ?? path.resolve(process.cwd(), "dist/client");
+
+  async function scanOpenAttendance(token: string, courses: CourseEntry[], checkedAt: string) {
+    return mapWithConcurrency(
+      courses,
+      UPSTREAM_CONCURRENCY,
+      async (course): Promise<CourseAttendanceResult> => {
+        try {
+          const attendanceHtml = await spectrum.fetchAttendancePage(token, course.attendanceUrl);
+          const openLinks = parseAttendanceTable(attendanceHtml, course.attendanceUrl);
+          const warnings: string[] = [];
+
+          const openSessions = (
+            await mapWithConcurrency(openLinks, UPSTREAM_CONCURRENCY, async (session): Promise<OpenSession | null> => {
+              try {
+                const formHtml = await spectrum.fetchSubmissionForm(token, session.submitUrl);
+                const parsedForm = parseSubmissionForm(formHtml, session.submitUrl);
+                return {
+                  sessionId: session.sessionId,
+                  submitUrl: session.submitUrl,
+                  description: session.description,
+                  dateLabel: session.dateLabel,
+                  statusOptions: parsedForm.statusOptions,
+                  requiresPassword: parsedForm.requiresPassword
+                };
+              } catch (err) {
+                if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
+                warnings.push(err instanceof Error ? err.message : "Failed to load submission form");
+                return null;
+              }
+            })
+          ).filter((s): s is OpenSession => s !== null);
+
+          return {
+            course,
+            openSessions,
+            warning: warnings.length > 0 ? warnings.join("; ") : undefined,
+            checkedAt
+          };
+        } catch (err) {
+          if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
+          return {
+            course,
+            openSessions: [],
+            warning: err instanceof Error ? err.message : "Failed to check course attendance",
+            checkedAt
+          };
+        }
+      }
+    );
+  }
+
+  async function runNotificationCheck(): Promise<NotifyCheckResponse> {
+    const checkedAt = new Date().toISOString();
+    const webhookUrl = await store.readWebhookUrl();
+    if (!webhookUrl) {
+      throw new AppError("VALIDATION_ERROR", "No Discord webhook URL is configured", 400);
+    }
+
+    const token = await store.readSession();
+    const courses = await store.readCourses();
+    const state = await store.readNotifyState();
+    const nowMs = Date.now();
+    const warnings: string[] = [];
+
+    if (!token) {
+      let expiredAlertSent = false;
+      if (!state.expiryAlertedAt || nowMs - state.expiryAlertedAt > EXPIRY_ALERT_COOLDOWN_MS) {
+        await sendDiscordWebhook(
+          webhookUrl,
+          {
+            content:
+              "SPeCTRUM attendance check skipped: no MoodleSession cookie is saved. Open your dashboard to paste a fresh cookie."
+          },
+          webhookFetch
+        );
+        state.expiryAlertedAt = nowMs;
+        state.lastNotifiedAt = checkedAt;
+        await store.writeNotifyState(state);
+        expiredAlertSent = true;
+      }
+      return {
+        checkedCourses: 0,
+        openSessionsFound: 0,
+        alertsSent: 0,
+        expiredAlertSent,
+        warnings: ["No MoodleSession cookie configured"],
+        checkedAt
+      };
+    }
+
+    let results: CourseAttendanceResult[];
+    try {
+      results = await scanOpenAttendance(token, courses, checkedAt);
+    } catch (err) {
+      if (err instanceof AppError && err.code === "SESSION_EXPIRED") {
+        let expiredAlertSent = false;
+        if (!state.expiryAlertedAt || nowMs - state.expiryAlertedAt > EXPIRY_ALERT_COOLDOWN_MS) {
+          await sendDiscordWebhook(
+            webhookUrl,
+            {
+              content:
+                "Your SPeCTRUM MoodleSession cookie expired. Sign in to spectrum.um.edu.my and paste a fresh cookie in your dashboard."
+            },
+            webhookFetch
+          );
+          state.expiryAlertedAt = nowMs;
+          state.lastNotifiedAt = checkedAt;
+          await store.writeNotifyState(state);
+          expiredAlertSent = true;
+        }
+        return {
+          checkedCourses: courses.length,
+          openSessionsFound: 0,
+          alertsSent: 0,
+          expiredAlertSent,
+          warnings: [err.message],
+          checkedAt
+        };
+      }
+      throw err;
+    }
+
+    state.expiryAlertedAt = null;
+    const newAlerts: Array<{ courseName: string; attendanceUrl: string; session: OpenSession }> = [];
+    let openSessionsFound = 0;
+
+    for (const item of results) {
+      if (item.warning) warnings.push(`${item.course.courseName}: ${item.warning}`);
+      for (const session of item.openSessions) {
+        openSessionsFound++;
+        const key = `${item.course.attendanceUrl}#${session.sessionId}`;
+        const lastSent = state.notifiedKeys[key];
+        if (!lastSent || nowMs - lastSent > NOTIFY_DEDUP_MS) {
+          newAlerts.push({
+            courseName: item.course.courseName,
+            attendanceUrl: item.course.attendanceUrl,
+            session
+          });
+        }
+      }
+    }
+
+    if (newAlerts.length > 0) {
+      const appUrl = process.env.APP_ORIGIN;
+      await sendDiscordWebhook(
+        webhookUrl,
+        formatOpenSessionsEmbed(newAlerts, appUrl),
+        webhookFetch
+      );
+      for (const alert of newAlerts) {
+        state.notifiedKeys[`${alert.attendanceUrl}#${alert.session.sessionId}`] = nowMs;
+      }
+      state.lastNotifiedAt = checkedAt;
+    }
+
+    await store.writeNotifyState(state);
+
+    return {
+      checkedCourses: courses.length,
+      openSessionsFound,
+      alertsSent: newAlerts.length,
+      expiredAlertSent: false,
+      warnings,
+      checkedAt
+    };
+  }
+
+  return async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    const isVercel = process.env.VERCEL === "1";
+    const appSecret = process.env.APP_ACCESS_SECRET ?? "";
+    const cronSecret = process.env.CRON_SECRET ?? "";
+    const authRequired = isVercel || appSecret.length > 0;
+
+    if (!isAllowedRequestHost(req, isVercel)) {
+      res.writeHead(403, { "Content-Type": "text/plain" });
+      res.end("Forbidden host or origin");
+      return;
+    }
+
+    const host = req.headers.host ?? "127.0.0.1";
+    const requestUrl = new URL(req.url ?? "/", `http://${host}`);
+    const pathname = requestUrl.pathname;
+    const method = req.method ?? "GET";
+
+    try {
+      // Fail closed in Vercel production if APP_ACCESS_SECRET is missing or too short
+      if (isVercel && pathname.startsWith("/api/") && pathname !== "/api/cron/notify") {
+        if (appSecret.length < 16) {
+          throw new AppError(
+            "VALIDATION_ERROR",
+            "Server misconfigured: APP_ACCESS_SECRET (16+ chars) is required in production",
+            503
+          );
+        }
+      }
+
+      if (pathname === "/api/auth/status" && method === "GET") {
+        if (!authRequired) {
+          sendOk<AuthStatus>(res, { authRequired: false, authenticated: true });
+          return;
+        }
+        const cookies = parseCookies(req.headers.cookie);
+        const authenticated = verifyAuthToken(cookies[AUTH_COOKIE_NAME], appSecret);
+        sendOk<AuthStatus>(res, { authRequired: true, authenticated });
+        return;
+      }
+
+      if (pathname === "/api/auth/login" && method === "POST") {
+        if (!authRequired) {
+          sendOk<AuthStatus>(res, { authRequired: false, authenticated: true });
+          return;
+        }
+        const body = (await readJsonBody(req)) as { secret?: unknown };
+        const provided = typeof body.secret === "string" ? body.secret : "";
+        if (!provided || !safeEqual(provided, appSecret)) {
+          throw new AppError("UNAUTHORIZED", "Invalid access secret", 401);
+        }
+        const signed = signAuthToken(appSecret);
+        const secureAttr = isVercel ? "; Secure" : "";
+        const cookieHeader = `${AUTH_COOKIE_NAME}=${encodeURIComponent(signed)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${AUTH_MAX_AGE_SECONDS}${secureAttr}`;
+        sendOk<AuthStatus>(
+          res,
+          { authRequired: true, authenticated: true },
+          200,
+          { "Set-Cookie": cookieHeader }
+        );
+        return;
+      }
+
+      if (pathname === "/api/auth/logout" && method === "POST") {
+        const secureAttr = isVercel ? "; Secure" : "";
+        const cookieHeader = `${AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`;
+        sendOk<AuthStatus>(
+          res,
+          { authRequired, authenticated: !authRequired },
+          200,
+          { "Set-Cookie": cookieHeader }
+        );
+        return;
+      }
+
+      if (pathname === "/api/cron/notify" && method === "GET") {
+        if (!cronSecret || cronSecret.length < 16) {
+          throw new AppError(
+            "VALIDATION_ERROR",
+            "Server misconfigured: CRON_SECRET (16+ chars) is required for scheduled checks",
+            503
+          );
+        }
+        const authHeader = req.headers.authorization ?? "";
+        const expected = `Bearer ${cronSecret}`;
+        if (!safeEqual(authHeader, expected)) {
+          throw new AppError("UNAUTHORIZED", "Invalid cron authorization token", 401);
+        }
+        const summary = await runNotificationCheck();
+        sendOk<NotifyCheckResponse>(res, summary);
+        return;
+      }
+
+      // Require authenticated cookie for all other /api/* endpoints when auth is enabled
+      if (pathname.startsWith("/api/") && authRequired) {
+        const cookies = parseCookies(req.headers.cookie);
+        if (!verifyAuthToken(cookies[AUTH_COOKIE_NAME], appSecret)) {
+          throw new AppError("UNAUTHORIZED", "Authentication required; unlock the desk first", 401);
+        }
+      }
+
+      if (pathname === "/api/session" && method === "GET") {
+        const token = await store.readSession();
+        if (!token) {
+          sendOk<SessionStatus>(res, { configured: false, valid: false, checkedAt: null });
+          return;
+        }
+        const shouldVerify = requestUrl.searchParams.get("verify") === "1";
+        if (!shouldVerify) {
+          sendOk<SessionStatus>(res, { configured: true, valid: true, checkedAt: null });
+          return;
+        }
+        const checkedAt = new Date().toISOString();
+        try {
+          await spectrum.verifySession(token);
+          sendOk<SessionStatus>(res, { configured: true, valid: true, checkedAt });
+        } catch (err) {
+          if (err instanceof AppError && err.code === "SESSION_EXPIRED") {
+            sendOk<SessionStatus>(res, { configured: true, valid: false, checkedAt });
+            return;
+          }
+          throw err;
+        }
+        return;
+      }
+
+      if (pathname === "/api/session" && method === "PUT") {
+        const body = (await readJsonBody(req)) as { moodleSession?: unknown };
+        const rawCookie = typeof body.moodleSession === "string" ? body.moodleSession.trim() : "";
+        if (!rawCookie || /\s/.test(rawCookie)) {
+          throw new AppError(
+            "VALIDATION_ERROR",
+            "MoodleSession cookie must be a non-empty token without whitespace",
+            400
+          );
+        }
+        await spectrum.verifySession(rawCookie);
+        const checkedAt = await store.writeSession(rawCookie);
+        const state = await store.readNotifyState();
+        state.expiryAlertedAt = null;
+        await store.writeNotifyState(state);
+        sendOk<SessionStatus>(res, { configured: true, valid: true, checkedAt });
+        return;
+      }
+
+      if (pathname === "/api/session" && method === "DELETE") {
+        await store.deleteSession();
+        sendOk<SessionStatus>(res, { configured: false, valid: false, checkedAt: null });
+        return;
+      }
+
+      if (pathname === "/api/webhook" && method === "GET") {
+        const webhookUrl = await store.readWebhookUrl();
+        const state = await store.readNotifyState();
+        sendOk<WebhookStatus>(res, {
+          configured: Boolean(webhookUrl),
+          maskedUrl: webhookUrl ? maskWebhookUrl(webhookUrl) : null,
+          lastNotifiedAt: state.lastNotifiedAt
+        });
+        return;
+      }
+
+      if (pathname === "/api/webhook" && method === "PUT") {
+        const body = (await readJsonBody(req)) as { webhookUrl?: unknown };
+        const rawUrl = typeof body.webhookUrl === "string" ? body.webhookUrl.trim() : "";
+        const validated = validateDiscordWebhookUrl(rawUrl);
+        await store.writeWebhookUrl(validated.href);
+        const state = await store.readNotifyState();
+        sendOk<WebhookStatus>(res, {
+          configured: true,
+          maskedUrl: maskWebhookUrl(validated.href),
+          lastNotifiedAt: state.lastNotifiedAt
+        });
+        return;
+      }
+
+      if (pathname === "/api/webhook" && method === "DELETE") {
+        await store.deleteWebhookUrl();
+        const state = await store.readNotifyState();
+        sendOk<WebhookStatus>(res, {
+          configured: false,
+          maskedUrl: null,
+          lastNotifiedAt: state.lastNotifiedAt
+        });
+        return;
+      }
+
+      if (pathname === "/api/webhook/test" && method === "POST") {
+        const webhookUrl = await store.readWebhookUrl();
+        if (!webhookUrl) {
+          throw new AppError("VALIDATION_ERROR", "Save a Discord webhook URL first", 400);
+        }
+        await sendDiscordWebhook(
+          webhookUrl,
+          { content: "Test alert from SPeCTRUM Attendance — Discord webhook is connected." },
+          webhookFetch
+        );
+        sendOk<{ sent: true }>(res, { sent: true });
+        return;
+      }
+
+      if (pathname === "/api/notifications/check" && method === "POST") {
+        const summary = await runNotificationCheck();
+        sendOk<NotifyCheckResponse>(res, summary);
+        return;
+      }
+
+      if (pathname === "/api/courses" && method === "GET") {
+        const courses = await store.readCourses();
+        sendOk<CourseEntry[]>(res, courses);
+        return;
+      }
+
+      if (pathname === "/api/courses" && method === "PUT") {
+        const body = (await readJsonBody(req)) as { courses?: unknown };
+        const courses = validateCourseEntries(body.courses);
+        await store.writeCourses(courses);
+        sendOk<CourseEntry[]>(res, courses);
+        return;
+      }
+
+      if (pathname === "/api/courses/sync" && method === "POST") {
+        const token = requireToken(await store.readSession());
+        const warnings: string[] = [];
+        const { sesskey, html } = await spectrum.fetchDashboard(token);
+
+        let discoveredCourses = parseEnrolledCourses(html);
+        if (discoveredCourses.length === 0 && sesskey) {
+          try {
+            const ajaxJson = await spectrum.fetchEnrolledCoursesAjax(token, sesskey);
+            discoveredCourses = parseEnrolledCourses(ajaxJson);
+          } catch (err) {
+            if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
+            warnings.push(
+              err instanceof Error ? `Course AJAX fallback failed: ${err.message}` : "Course AJAX fallback failed"
+            );
+          }
+        }
+
+        if (discoveredCourses.length === 0) {
+          throw new AppError(
+            "PARSE_ERROR",
+            "No enrolled courses found on SPeCTRUM dashboard. Use manual course URLs as fallback.",
+            502
+          );
+        }
+
+        const scanned = await mapWithConcurrency(discoveredCourses, UPSTREAM_CONCURRENCY, async (course) => {
+          try {
+            const courseHtml = await spectrum.fetchCoursePage(token, course.courseUrl);
+            return parseCourseAttendanceLinks(courseHtml, course);
+          } catch (err) {
+            if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
+            warnings.push(`Skipped ${course.courseName}: ${err instanceof Error ? err.message : "parse error"}`);
+            return [] as CourseEntry[];
+          }
+        });
+
+        const existing = await store.readCourses();
+        const manualEntries = existing.filter((c) => c.source === "manual");
+        const manualUrls = new Set(manualEntries.map((c) => c.attendanceUrl));
+        const syncedMap = new Map<string, CourseEntry>();
+
+        for (const entry of scanned.flat()) {
+          if (!manualUrls.has(entry.attendanceUrl)) {
+            syncedMap.set(entry.attendanceUrl, entry);
+          }
+        }
+
+        const merged = [...manualEntries, ...syncedMap.values()];
+        await store.writeCourses(merged);
+        sendOk<SyncCoursesResponse>(res, { courses: merged, warnings });
+        return;
+      }
+
+      if (pathname === "/api/attendance" && method === "GET") {
+        const token = requireToken(await store.readSession());
+        const courses = await store.readCourses();
+        const checkedAt = new Date().toISOString();
+        const results = await scanOpenAttendance(token, courses, checkedAt);
+        sendOk<AttendanceCheckResponse>(res, { results, checkedAt });
+        return;
+      }
+
+      if (pathname === "/api/attendance/submit" && method === "POST") {
+        const token = requireToken(await store.readSession());
+        const body = (await readJsonBody(req)) as Partial<SubmitAttendanceRequest>;
+        const submitUrl = typeof body.submitUrl === "string" ? body.submitUrl.trim() : "";
+        const statusId = typeof body.statusId === "string" ? body.statusId.trim() : "";
+        const password = typeof body.password === "string" ? body.password : "";
+
+        if (!submitUrl || !statusId) {
+          throw new AppError("VALIDATION_ERROR", "submitUrl and statusId are required", 400);
+        }
+        const validatedSubmitUrl = validateSpectrumUrl(submitUrl, ["/mod/attendance/attendance.php"]).href;
+
+        const formHtml = await spectrum.fetchSubmissionForm(token, validatedSubmitUrl);
+        const form = parseSubmissionForm(formHtml, validatedSubmitUrl);
+
+        if (!form.statusOptions.some((opt) => opt.id === statusId)) {
+          throw new AppError("VALIDATION_ERROR", "Selected status is not available for this session", 400);
+        }
+        if (form.requiresPassword && !password.trim()) {
+          throw new AppError("VALIDATION_ERROR", "Session password is required by the lecturer", 400);
+        }
+
+        const fields: Record<string, string> = {
+          ...form.hiddenFields,
+          status: statusId
+        };
+        if (form.requiresPassword) {
+          fields.studentpassword = password;
+        }
+
+        const resultHtml = await spectrum.postSubmissionForm(token, form.actionUrl, fields);
+        const outcome = parseSubmissionResult(resultHtml);
+        if (!outcome.submitted) {
+          throw new AppError(
+            "SUBMIT_REJECTED",
+            outcome.errorMessage ?? "SPeCTRUM rejected the attendance submission",
+            422
+          );
+        }
+
+        sendOk<SubmitAttendanceResponse>(res, {
+          submitted: true,
+          recordedStatus: outcome.recordedStatus ?? "Recorded"
+        });
+        return;
+      }
+
+      if (pathname.startsWith("/api/")) {
+        throw new AppError("VALIDATION_ERROR", `Endpoint not found: ${method} ${pathname}`, 404);
+      }
+
+      if (method === "GET") {
+        const served = await serveStatic(res, clientDistDir, pathname);
+        if (served) return;
+      }
+
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("Not found");
+    } catch (err) {
+      sendError(res, err);
+    }
+  };
+}
+
+export function createServer(options: ServerOptions = {}): http.Server {
+  return http.createServer(createRequestHandler(options));
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const port = Number(process.env.PORT) || 3001;
+  const server = createServer();
+  server.listen(port, "127.0.0.1", () => {
+    console.log(`SPeCTRUM proxy listening at http://127.0.0.1:${port}`);
+  });
+}

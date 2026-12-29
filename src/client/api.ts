@@ -1,0 +1,114 @@
+import type {
+  ApiResponse,
+  AttendanceCheckResponse,
+  AuthStatus,
+  CourseEntry,
+  NotifyCheckResponse,
+  SessionStatus,
+  SubmitAttendanceRequest,
+  SubmitAttendanceResponse,
+  SyncCoursesResponse,
+  WebhookStatus
+} from "../shared/types";
+
+async function request<T>(url: string, init?: RequestInit): Promise<ApiResponse<T>> {
+  try {
+    const res = await fetch(url, {
+      ...init,
+      headers: {
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...init?.headers
+      }
+    });
+    return (await res.json()) as ApiResponse<T>;
+  } catch {
+    return {
+      ok: false,
+      error: {
+        code: "UPSTREAM_ERROR",
+        message: "Cannot reach the server API. Check that the server or deployment is running."
+      }
+    };
+  }
+}
+
+export function getAuthStatus(): Promise<ApiResponse<AuthStatus>> {
+  return request<AuthStatus>("/api/auth/status");
+}
+
+export function login(secret: string): Promise<ApiResponse<AuthStatus>> {
+  return request<AuthStatus>("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ secret })
+  });
+}
+
+export function logout(): Promise<ApiResponse<AuthStatus>> {
+  return request<AuthStatus>("/api/auth/logout", { method: "POST" });
+}
+
+export function getSession(verify = false): Promise<ApiResponse<SessionStatus>> {
+  return request<SessionStatus>(verify ? "/api/session?verify=1" : "/api/session");
+}
+
+export function saveSession(moodleSession: string): Promise<ApiResponse<SessionStatus>> {
+  return request<SessionStatus>("/api/session", {
+    method: "PUT",
+    body: JSON.stringify({ moodleSession })
+  });
+}
+
+export function clearSession(): Promise<ApiResponse<SessionStatus>> {
+  return request<SessionStatus>("/api/session", { method: "DELETE" });
+}
+
+export function getWebhook(): Promise<ApiResponse<WebhookStatus>> {
+  return request<WebhookStatus>("/api/webhook");
+}
+
+export function saveWebhook(webhookUrl: string): Promise<ApiResponse<WebhookStatus>> {
+  return request<WebhookStatus>("/api/webhook", {
+    method: "PUT",
+    body: JSON.stringify({ webhookUrl })
+  });
+}
+
+export function clearWebhook(): Promise<ApiResponse<WebhookStatus>> {
+  return request<WebhookStatus>("/api/webhook", { method: "DELETE" });
+}
+
+export function testWebhook(): Promise<ApiResponse<{ sent: true }>> {
+  return request<{ sent: true }>("/api/webhook/test", { method: "POST" });
+}
+
+export function runNotifyCheck(): Promise<ApiResponse<NotifyCheckResponse>> {
+  return request<NotifyCheckResponse>("/api/notifications/check", { method: "POST" });
+}
+
+export function getCourses(): Promise<ApiResponse<CourseEntry[]>> {
+  return request<CourseEntry[]>("/api/courses");
+}
+
+export function syncCourses(): Promise<ApiResponse<SyncCoursesResponse>> {
+  return request<SyncCoursesResponse>("/api/courses/sync", { method: "POST" });
+}
+
+export function saveCourses(courses: CourseEntry[]): Promise<ApiResponse<CourseEntry[]>> {
+  return request<CourseEntry[]>("/api/courses", {
+    method: "PUT",
+    body: JSON.stringify({ courses })
+  });
+}
+
+export function getAttendance(): Promise<ApiResponse<AttendanceCheckResponse>> {
+  return request<AttendanceCheckResponse>("/api/attendance");
+}
+
+export function submitAttendance(
+  payload: SubmitAttendanceRequest
+): Promise<ApiResponse<SubmitAttendanceResponse>> {
+  return request<SubmitAttendanceResponse>("/api/attendance/submit", {
+    method: "POST",
+    body: JSON.stringify(payload)
+  });
+}

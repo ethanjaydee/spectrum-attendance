@@ -1,0 +1,578 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import type {
+  AuthStatus,
+  CourseAttendanceResult,
+  CourseEntry,
+  NotifyCheckResponse,
+  SessionStatus,
+  WebhookStatus
+} from "../shared/types";
+import {
+  clearSession,
+  clearWebhook,
+  getAttendance,
+  getAuthStatus,
+  getCourses,
+  getSession,
+  getWebhook,
+  login,
+  logout,
+  runNotifyCheck,
+  saveCourses,
+  saveSession,
+  saveWebhook,
+  submitAttendance,
+  syncCourses,
+  testWebhook
+} from "./api";
+import { AttendanceList } from "./components/AttendanceList";
+import { CourseSyncPanel } from "./components/CourseSyncPanel";
+import { BrandMark, IconAlert, IconRefresh } from "./components/Icons";
+import { LandingPage } from "./components/LandingPage";
+import { SessionBar } from "./components/SessionBar";
+import { WebhookPanel } from "./components/WebhookPanel";
+import styles from "./styles.module.css";
+
+type ViewMode = "overview" | "dashboard";
+
+function readViewFromHash(): ViewMode {
+  return window.location.hash === "#dashboard" ? "dashboard" : "overview";
+}
+
+export function App() {
+  const [view, setView] = useState<ViewMode>(() => readViewFromHash());
+  const [auth, setAuth] = useState<AuthStatus>({ authRequired: false, authenticated: true });
+  const [authLoaded, setAuthLoaded] = useState(false);
+  const [secretInput, setSecretInput] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [session, setSession] = useState<SessionStatus>({
+    configured: false,
+    valid: false,
+    checkedAt: null
+  });
+  const [courses, setCourses] = useState<CourseEntry[]>([]);
+  const [syncWarnings, setSyncWarnings] = useState<string[]>([]);
+  const [results, setResults] = useState<CourseAttendanceResult[]>([]);
+  const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
+
+  const [webhook, setWebhook] = useState<WebhookStatus>({
+    configured: false,
+    maskedUrl: null,
+    lastNotifiedAt: null
+  });
+  const [webhookBusy, setWebhookBusy] = useState(false);
+  const [webhookError, setWebhookError] = useState<string | null>(null);
+  const [webhookNotice, setWebhookNotice] = useState<string | null>(null);
+  const [notifySummary, setNotifySummary] = useState<NotifyCheckResponse | null>(null);
+
+  const [sessionBusy, setSessionBusy] = useState(false);
+  const [coursesBusy, setCoursesBusy] = useState(false);
+  const [attendanceBusy, setAttendanceBusy] = useState(false);
+
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [coursesError, setCoursesError] = useState<string | null>(null);
+  const [attendanceError, setAttendanceError] = useState<string | null>(null);
+
+  const navigate = useCallback((nextView: ViewMode) => {
+    setView(nextView);
+    const targetHash = nextView === "dashboard" ? "#dashboard" : "#overview";
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  useEffect(() => {
+    const onHashChange = () => setView(readViewFromHash());
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  const loadProtectedState = useCallback(async () => {
+    const [sessRes, coursesRes, webhookRes] = await Promise.all([
+      getSession(false),
+      getCourses(),
+      getWebhook()
+    ]);
+    if (sessRes.ok) {
+      setSession(sessRes.data);
+    } else if (sessRes.error.code === "UNAUTHORIZED") {
+      setAuth({ authRequired: true, authenticated: false });
+      return;
+    } else {
+      setSessionError(sessRes.error.message);
+    }
+    if (coursesRes.ok) setCourses(coursesRes.data);
+    else setCoursesError(coursesRes.error.message);
+    if (webhookRes.ok) setWebhook(webhookRes.data);
+    else setWebhookError(webhookRes.error.message);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      const authRes = await getAuthStatus();
+      if (!active) return;
+      if (authRes.ok) {
+        setAuth(authRes.data);
+        setAuthLoaded(true);
+        if (!authRes.data.authRequired || authRes.data.authenticated) {
+          await loadProtectedState();
+        }
+      } else {
+        setAuthError(authRes.error.message);
+        setAuthLoaded(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [loadProtectedState]);
+
+  const markSessionExpired = useCallback((message: string) => {
+    setSession((prev) => ({ ...prev, valid: false, checkedAt: new Date().toISOString() }));
+    setSessionError(message);
+  }, []);
+
+  async function handleUnlock(e: FormEvent): Promise<void> {
+    e.preventDefault();
+    const secret = secretInput;
+    if (!secret) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    const res = await login(secret);
+    setAuthBusy(false);
+    if (!res.ok) {
+      setAuthError(res.error.message);
+      return;
+    }
+    setSecretInput("");
+    setAuth(res.data);
+    await loadProtectedState();
+  }
+
+  async function handleLock(): Promise<void> {
+    await logout();
+    setAuth({ authRequired: true, authenticated: false });
+    setResults([]);
+    setLastCheckedAt(null);
+  }
+
+  async function handleSaveSession(moodleSession: string): Promise<boolean> {
+    setSessionBusy(true);
+    setSessionError(null);
+    const res = await saveSession(moodleSession);
+    setSessionBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") setAuth({ authRequired: true, authenticated: false });
+      setSessionError(res.error.message);
+      return false;
+    }
+    setSession(res.data);
+    return true;
+  }
+
+  async function handleVerifySession(): Promise<void> {
+    setSessionBusy(true);
+    setSessionError(null);
+    const res = await getSession(true);
+    setSessionBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") setAuth({ authRequired: true, authenticated: false });
+      setSessionError(res.error.message);
+      return;
+    }
+    setSession(res.data);
+    if (res.data.configured && !res.data.valid) {
+      setSessionError("Stored MoodleSession cookie expired. Paste a fresh value.");
+    }
+  }
+
+  async function handleClearSession(): Promise<void> {
+    setSessionBusy(true);
+    setSessionError(null);
+    const res = await clearSession();
+    setSessionBusy(false);
+    if (!res.ok) {
+      setSessionError(res.error.message);
+      return;
+    }
+    setSession(res.data);
+    setResults([]);
+    setLastCheckedAt(null);
+  }
+
+  async function handleSaveWebhook(url: string): Promise<boolean> {
+    setWebhookBusy(true);
+    setWebhookError(null);
+    setWebhookNotice(null);
+    const res = await saveWebhook(url);
+    setWebhookBusy(false);
+    if (!res.ok) {
+      setWebhookError(res.error.message);
+      return false;
+    }
+    setWebhook(res.data);
+    setWebhookNotice("Discord webhook saved");
+    return true;
+  }
+
+  async function handleTestWebhook(): Promise<void> {
+    setWebhookBusy(true);
+    setWebhookError(null);
+    setWebhookNotice(null);
+    const res = await testWebhook();
+    setWebhookBusy(false);
+    if (!res.ok) {
+      setWebhookError(res.error.message);
+      return;
+    }
+    setWebhookNotice("Test alert sent to Discord");
+  }
+
+  async function handleClearWebhook(): Promise<void> {
+    setWebhookBusy(true);
+    setWebhookError(null);
+    setWebhookNotice(null);
+    const res = await clearWebhook();
+    setWebhookBusy(false);
+    if (!res.ok) {
+      setWebhookError(res.error.message);
+      return;
+    }
+    setWebhook(res.data);
+    setNotifySummary(null);
+  }
+
+  async function handleCheckAndNotify(): Promise<void> {
+    setWebhookBusy(true);
+    setWebhookError(null);
+    setWebhookNotice(null);
+    const res = await runNotifyCheck();
+    setWebhookBusy(false);
+    if (!res.ok) {
+      setWebhookError(res.error.message);
+      return;
+    }
+    setNotifySummary(res.data);
+    if (res.data.expiredAlertSent) {
+      markSessionExpired("MoodleSession expired; expiry alert sent to Discord");
+    } else if (res.data.alertsSent > 0) {
+      setWebhookNotice(`Sent alert for ${res.data.alertsSent} open session(s)`);
+    } else {
+      setWebhookNotice("No new open sessions to alert");
+    }
+  }
+
+  async function handleSyncCourses(): Promise<void> {
+    setCoursesBusy(true);
+    setCoursesError(null);
+    setSyncWarnings([]);
+    const res = await syncCourses();
+    setCoursesBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") {
+        setAuth({ authRequired: true, authenticated: false });
+      } else if (res.error.code === "SESSION_EXPIRED" || res.error.code === "SESSION_MISSING") {
+        markSessionExpired(res.error.message);
+      } else {
+        setCoursesError(res.error.message);
+      }
+      return;
+    }
+    setCourses(res.data.courses);
+    setSyncWarnings(res.data.warnings);
+  }
+
+  async function handleSaveCourses(nextCourses: CourseEntry[]): Promise<boolean> {
+    setCoursesBusy(true);
+    setCoursesError(null);
+    const res = await saveCourses(nextCourses);
+    setCoursesBusy(false);
+    if (!res.ok) {
+      setCoursesError(res.error.message);
+      return false;
+    }
+    setCourses(res.data);
+    return true;
+  }
+
+  async function handleRefreshAttendance(): Promise<void> {
+    setAttendanceBusy(true);
+    setAttendanceError(null);
+    const res = await getAttendance();
+    setAttendanceBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") {
+        setAuth({ authRequired: true, authenticated: false });
+      } else if (res.error.code === "SESSION_EXPIRED" || res.error.code === "SESSION_MISSING") {
+        markSessionExpired(res.error.message);
+      } else {
+        setAttendanceError(res.error.message);
+      }
+      return;
+    }
+    setResults(res.data.results);
+    setLastCheckedAt(res.data.checkedAt);
+  }
+
+  async function handleSubmitAttendance(
+    submitUrl: string,
+    statusId: string,
+    password?: string
+  ): Promise<{ ok: boolean; message: string }> {
+    const res = await submitAttendance({ submitUrl, statusId, password });
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") {
+        setAuth({ authRequired: true, authenticated: false });
+      } else if (res.error.code === "SESSION_EXPIRED" || res.error.code === "SESSION_MISSING") {
+        markSessionExpired(res.error.message);
+      }
+      return { ok: false, message: res.error.message };
+    }
+    return { ok: true, message: res.data.recordedStatus };
+  }
+
+  const locked = auth.authRequired && !auth.authenticated;
+  const sessionReady = !locked && session.configured && session.valid;
+  const openSessionCount = results.reduce((sum, item) => sum + item.openSessions.length, 0);
+  const surfaceClass = view === "overview" ? styles.surfaceWarm : styles.surfaceGraphite;
+
+  return (
+    <div className={`${styles.appShell} ${surfaceClass}`}>
+      <header className={styles.navbar}>
+        <div className={styles.navInner}>
+          <button
+            type="button"
+            onClick={() => navigate("overview")}
+            className={styles.brandButton}
+          >
+            <BrandMark size={18} />
+            <span className={styles.brandName}>SPeCTRUM Attendance</span>
+          </button>
+
+          <nav className={styles.navLinks} aria-label="Primary">
+            <button
+              type="button"
+              onClick={() => navigate("overview")}
+              className={`${styles.navLink} ${view === "overview" ? styles.navLinkActive : ""}`}
+              aria-current={view === "overview" ? "page" : undefined}
+            >
+              Overview
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate("dashboard")}
+              className={`${styles.navLink} ${view === "dashboard" ? styles.navLinkActive : ""}`}
+              aria-current={view === "dashboard" ? "page" : undefined}
+            >
+              Dashboard
+            </button>
+          </nav>
+
+          <div className={styles.navRight}>
+            <span className={styles.navStatus}>
+              <span
+                className={`${styles.dot} ${
+                  locked || !session.configured
+                    ? styles.dotMuted
+                    : session.valid
+                      ? styles.dotPositive
+                      : styles.dotNegative
+                }`}
+              />
+              <span className={styles.monoMeta}>
+                {locked
+                  ? "Locked"
+                  : !session.configured
+                    ? "Not set"
+                    : session.valid
+                      ? "Connected"
+                      : "Expired"}
+              </span>
+            </span>
+
+            {auth.authRequired && auth.authenticated && view === "dashboard" && (
+              <button
+                type="button"
+                onClick={() => void handleLock()}
+                className={styles.buttonGhost}
+              >
+                Lock
+              </button>
+            )}
+
+            {view === "overview" ? (
+              <button
+                type="button"
+                onClick={() => navigate("dashboard")}
+                className={styles.navButton}
+              >
+                Open dashboard
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={locked || attendanceBusy || !sessionReady || courses.length === 0}
+                onClick={() => void handleRefreshAttendance()}
+                className={styles.navButton}
+              >
+                <IconRefresh size={16} className={attendanceBusy ? styles.spinIcon : undefined} />
+                <span>{attendanceBusy ? "Checking" : "Refresh"}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className={view === "overview" ? styles.mainLanding : styles.mainDashboard}>
+        {view === "overview" ? (
+          <LandingPage
+            sessionReady={sessionReady}
+            courseCount={courses.length}
+            onOpenDashboard={() => navigate("dashboard")}
+          />
+        ) : !authLoaded ? (
+          <div className={styles.emptyState}>
+            <p className={styles.metaText}>Loading desk</p>
+          </div>
+        ) : locked ? (
+          <div className={styles.authGate}>
+            <section className={styles.panel} aria-labelledby="unlock-heading">
+              <h1 id="unlock-heading" className={styles.pageTitle}>
+                Unlock desk
+              </h1>
+              <p className={styles.helperText}>
+                Enter your <code>APP_ACCESS_SECRET</code> to access your saved SPeCTRUM session and Discord alerts.
+              </p>
+              <form onSubmit={(e) => void handleUnlock(e)} className={styles.stackForm}>
+                <label htmlFor="desk-secret-input" className={styles.fieldLabel}>
+                  Access secret
+                </label>
+                <input
+                  id="desk-secret-input"
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="Enter access secret"
+                  value={secretInput}
+                  onChange={(e) => setSecretInput(e.target.value)}
+                  disabled={authBusy}
+                  className={styles.input}
+                />
+                <button
+                  type="submit"
+                  disabled={authBusy || !secretInput}
+                  className={styles.buttonPrimary}
+                >
+                  {authBusy ? "Unlocking" : "Unlock"}
+                </button>
+              </form>
+              {authError && (
+                <p role="alert" className={styles.errorBanner}>
+                  <IconAlert size={16} className={styles.inlineIcon} />
+                  <span>{authError}</span>
+                </p>
+              )}
+            </section>
+          </div>
+        ) : (
+          <div className={styles.dashboard}>
+            <div className={styles.dashboardHeader}>
+              <h1 className={styles.pageTitle}>Attendance desk</h1>
+            </div>
+
+            <div className={styles.summaryRow} aria-label="Attendance summary">
+              <div className={styles.statCard}>
+                <span className={styles.statLabel}>Session</span>
+                <span className={styles.statValue}>
+                  {!session.configured ? "Not set" : session.valid ? "Valid" : "Expired"}
+                </span>
+                <span className={styles.statMeta}>
+                  {session.checkedAt
+                    ? `Checked ${new Date(session.checkedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+                    : "Verify in left panel"}
+                </span>
+              </div>
+              <div className={styles.statCard}>
+                <span className={styles.statLabel}>Tracked courses</span>
+                <span className={styles.statValue}>{courses.length}</span>
+                <span className={styles.statMeta}>
+                  {courses.filter((c) => c.source === "manual").length} manual, {courses.filter((c) => c.source === "synced").length} synced
+                </span>
+              </div>
+              <div className={styles.statCard}>
+                <span className={styles.statLabel}>Open sessions</span>
+                <span className={styles.statValue}>
+                  {results.length === 0 ? "—" : openSessionCount}
+                </span>
+                <span className={styles.statMeta}>
+                  {lastCheckedAt
+                    ? `Refreshed ${new Date(lastCheckedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+                    : "Not refreshed yet"}
+                </span>
+              </div>
+            </div>
+
+            <div className={styles.workspaceGrid}>
+              <aside className={styles.sideRail}>
+                <SessionBar
+                  status={session}
+                  needsAttention={!sessionReady && Boolean(sessionError)}
+                  busy={sessionBusy}
+                  error={sessionError}
+                  onSave={handleSaveSession}
+                  onVerify={handleVerifySession}
+                  onClear={handleClearSession}
+                />
+
+                <CourseSyncPanel
+                  courses={courses}
+                  warnings={syncWarnings}
+                  busy={coursesBusy}
+                  sessionReady={sessionReady}
+                  error={coursesError}
+                  onSync={handleSyncCourses}
+                  onSaveCourses={handleSaveCourses}
+                />
+
+                <WebhookPanel
+                  status={webhook}
+                  busy={webhookBusy}
+                  error={webhookError}
+                  notice={webhookNotice}
+                  lastSummary={notifySummary}
+                  onSave={handleSaveWebhook}
+                  onTest={handleTestWebhook}
+                  onClear={handleClearWebhook}
+                  onCheckNotify={handleCheckAndNotify}
+                />
+              </aside>
+
+              <div className={styles.primaryColumn}>
+                <AttendanceList
+                  results={results}
+                  lastCheckedAt={lastCheckedAt}
+                  busy={attendanceBusy}
+                  sessionReady={sessionReady}
+                  courseCount={courses.length}
+                  error={attendanceError}
+                  onRefresh={handleRefreshAttendance}
+                  onSubmit={handleSubmitAttendance}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+
+      <footer className={styles.footer}>
+        <span>SPeCTRUM Attendance</span>
+        <span className={styles.monoMeta}>
+          {auth.authRequired ? "Private deployment · alert-only Discord webhook" : "Local or private Vercel deployment"}
+        </span>
+      </footer>
+    </div>
+  );
+}

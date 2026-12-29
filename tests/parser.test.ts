@@ -1,0 +1,140 @@
+import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  AppError,
+  extractSesskey,
+  parseAttendanceTable,
+  parseCourseAttendanceLinks,
+  parseEnrolledCourses,
+  parseSubmissionForm,
+  parseSubmissionResult
+} from "../src/server/parser.js";
+
+const fixturesDir = path.resolve(process.cwd(), "tests/fixtures");
+const readFixture = (name: string) => fs.readFileSync(path.join(fixturesDir, name), "utf8");
+
+describe("parser", () => {
+  it("extracts sesskey from authenticated dashboard HTML", () => {
+    const result = extractSesskey(readFixture("dashboard.html"));
+    expect(result).toEqual({ sesskey: "abc123XYZ", authenticated: true });
+  });
+
+  it("marks login HTML as unauthenticated", () => {
+    const loginHtml = '<form id="login" action="/login/index.php"><input name="password" /></form>';
+    expect(extractSesskey(loginHtml)).toEqual({ sesskey: "", authenticated: false });
+  });
+
+  it("parses enrolled courses from dashboard HTML", () => {
+    const courses = parseEnrolledCourses(readFixture("dashboard.html"));
+    expect(courses).toEqual([
+      {
+        courseName: "WIA2005 Algorithm Design and Analysis",
+        courseUrl: "https://spectrum.um.edu.my/course/view.php?id=9876"
+      },
+      {
+        courseName: "WIX2002 Project Management",
+        courseUrl: "https://spectrum.um.edu.my/course/view.php?id=5432"
+      }
+    ]);
+  });
+
+  it("parses enrolled courses from Moodle AJAX JSON", () => {
+    const ajaxJson = JSON.stringify([
+      {
+        error: false,
+        data: {
+          courses: [
+            {
+              id: 42,
+              fullname: "WIA1002 Data Structure",
+              viewurl: "https://spectrum.um.edu.my/course/view.php?id=42"
+            }
+          ]
+        }
+      }
+    ]);
+    expect(parseEnrolledCourses(ajaxJson)).toEqual([
+      {
+        courseName: "WIA1002 Data Structure",
+        courseUrl: "https://spectrum.um.edu.my/course/view.php?id=42"
+      }
+    ]);
+  });
+
+  it("extracts attendance activity links from course HTML", () => {
+    const links = parseCourseAttendanceLinks(readFixture("course-page.html"), {
+      courseName: "WIA2005 Algorithm Design and Analysis",
+      courseUrl: "https://spectrum.um.edu.my/course/view.php?id=9876"
+    });
+    expect(links).toHaveLength(2);
+    expect(links[0]).toMatchObject({
+      id: "mod-123456",
+      courseName: "WIA2005 Algorithm Design and Analysis — Lecture Attendance",
+      attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=123456",
+      source: "synced"
+    });
+    expect(links[1]).toMatchObject({
+      id: "mod-123457",
+      courseName: "WIA2005 Algorithm Design and Analysis",
+      attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=123457",
+      source: "synced"
+    });
+  });
+
+  it("finds open sessions and returns empty array when none are open", () => {
+    const baseUrl = "https://spectrum.um.edu.my/mod/attendance/view.php?id=123456";
+    const open = parseAttendanceTable(readFixture("attendance-open.html"), baseUrl);
+    expect(open).toEqual([
+      {
+        sessionId: "777",
+        submitUrl: "https://spectrum.um.edu.my/mod/attendance/attendance.php?sessid=777&sesskey=abc123XYZ",
+        description: "Week 10 Lecture",
+        dateLabel: "Mon 29 Dec 2026 10:00AM - 12:00PM"
+      }
+    ]);
+    expect(parseAttendanceTable(readFixture("attendance-empty.html"), baseUrl)).toEqual([]);
+  });
+
+  it("parses password-protected submission form and hidden Moodle fields", () => {
+    const submitUrl = "https://spectrum.um.edu.my/mod/attendance/attendance.php?sessid=777";
+    const form = parseSubmissionForm(readFixture("submit-form-password.html"), submitUrl);
+    expect(form.requiresPassword).toBe(true);
+    expect(form.actionUrl).toBe("https://spectrum.um.edu.my/mod/attendance/attendance.php");
+    expect(form.hiddenFields).toMatchObject({
+      sessid: "777",
+      sesskey: "liveKey999",
+      _qf__mod_attendance_form_studentattendance: "1",
+      submitbutton: "Save changes"
+    });
+    expect(form.statusOptions).toEqual([
+      { id: "101", label: "Present" },
+      { id: "102", label: "Late" },
+      { id: "103", label: "Absent" }
+    ]);
+  });
+
+  it("parses one-click form without password field and throws PARSE_ERROR on invalid HTML", () => {
+    const oneClickHtml = readFixture("submit-form-password.html").replace(
+      /<input[^>]*name="studentpassword"[^>]*>/,
+      ""
+    );
+    const form = parseSubmissionForm(oneClickHtml, "https://spectrum.um.edu.my/mod/attendance/attendance.php?sessid=777");
+    expect(form.requiresPassword).toBe(false);
+
+    expect(() =>
+      parseSubmissionForm("<html><body>Nothing here</body></html>", "https://spectrum.um.edu.my/mod/attendance/attendance.php")
+    ).toThrow(AppError);
+  });
+
+  it("distinguishes confirmed submission from HTTP 200 password rejection", () => {
+    expect(parseSubmissionResult(readFixture("submit-success.html"))).toEqual({
+      submitted: true,
+      recordedStatus: "Your attendance in this session has been recorded."
+    });
+    expect(parseSubmissionResult(readFixture("submit-error-password.html"))).toEqual({
+      submitted: false,
+      errorMessage: "Incorrect password. Please try again."
+    });
+  });
+});

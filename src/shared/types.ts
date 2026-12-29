@@ -1,0 +1,89 @@
+export type ApiErrorCode =
+  | "UNAUTHORIZED"
+  | "SESSION_MISSING"
+  | "SESSION_EXPIRED"
+  | "VALIDATION_ERROR"
+  | "PARSE_ERROR"
+  | "SUBMIT_REJECTED"
+  | "UPSTREAM_ERROR";
+
+export type ApiResponse<T> =
+  | { ok: true; data: T }
+  | { ok: false; error: { code: ApiErrorCode; message: string; detail?: string } };
+
+export interface SessionStatus {
+  configured: boolean;
+  valid: boolean;
+  checkedAt: string | null;
+}
+
+export interface CourseEntry {
+  id: string;
+  courseName: string;
+  courseUrl?: string;
+  attendanceUrl: string;
+  source: "synced" | "manual";
+  lastSyncedAt?: string;
+}
+
+export interface AttendanceStatusOption {
+  id: string;
+  label: string;
+}
+
+export interface OpenSession {
+  sessionId: string;
+  submitUrl: string;
+  description: string;
+  dateLabel: string;
+  statusOptions: AttendanceStatusOption[];
+  requiresPassword: boolean;
+}
+
+export interface CourseAttendanceResult {
+  course: CourseEntry;
+  openSessions: OpenSession[];
+  warning?: string;
+  checkedAt: string;
+}
+
+export interface AttendanceCheckResponse {
+  results: CourseAttendanceResult[];
+  checkedAt: string;
+}
+
+export interface SubmitAttendanceRequest {
+  submitUrl: string;
+  statusId: string;
+  password?: string;
+}
+
+export interface SubmitAttendanceResponse {
+  submitted: true;
+  recordedStatus: string;
+}
+
+export interface SyncCoursesResponse {
+  courses: CourseEntry[];
+  warnings: string[];
+}
+
+export interface AuthStatus {
+  authRequired: boolean;
+  authenticated: boolean;
+}
+
+export interface WebhookStatus {
+  configured: boolean;
+  maskedUrl: string | null;
+  lastNotifiedAt: string | null;
+}
+
+export interface NotifyCheckResponse {
+  checkedCourses: number;
+  openSessionsFound: number;
+  alertsSent: number;
+  expiredAlertSent: boolean;
+  warnings: string[];
+  checkedAt: string;
+}

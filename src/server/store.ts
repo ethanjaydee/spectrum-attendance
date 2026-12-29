@@ -1,0 +1,281 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { CourseEntry } from "../shared/types.js";
+
+interface SessionFile {
+  version: 1;
+  moodleSession: string;
+  updatedAt: string;
+}
+
+interface CoursesFile {
+  version: 1;
+  courses: CourseEntry[];
+}
+
+interface WebhookFile {
+  version: 1;
+  webhookUrl: string;
+  updatedAt: string;
+}
+
+export interface NotifyState {
+  notifiedKeys: Record<string, number>;
+  expiryAlertedAt: number | null;
+  lastNotifiedAt: string | null;
+}
+
+const NOTIFY_TTL_MS = 24 * 60 * 60 * 1000;
+const REDIS_TIMEOUT_MS = 8_000;
+
+export function resolveDataDir(overrideDir?: string): string {
+  return overrideDir ?? process.env.SPECTRUM_DATA_DIR ?? path.resolve(process.cwd(), "data");
+}
+
+function pruneNotifyState(state: NotifyState): NotifyState {
+  const cutoff = Date.now() - NOTIFY_TTL_MS;
+  const pruned: Record<string, number> = {};
+  for (const [k, ts] of Object.entries(state.notifiedKeys)) {
+    if (typeof ts === "number" && ts >= cutoff) {
+      pruned[k] = ts;
+    }
+  }
+  return {
+    notifiedKeys: pruned,
+    expiryAlertedAt: typeof state.expiryAlertedAt === "number" ? state.expiryAlertedAt : null,
+    lastNotifiedAt: typeof state.lastNotifiedAt === "string" ? state.lastNotifiedAt : null
+  };
+}
+
+function deriveEncryptionKey(): Buffer {
+  const raw = process.env.SPECTRUM_ENCRYPTION_KEY ?? process.env.APP_ACCESS_SECRET ?? "";
+  if (!raw) {
+    throw new Error("APP_ACCESS_SECRET or SPECTRUM_ENCRYPTION_KEY is required for encrypted storage");
+  }
+  return crypto.createHash("sha256").update(raw, "utf8").digest();
+}
+
+export function encryptSecret(plaintext: string): string {
+  const key = deriveEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString("base64url")}:${tag.toString("base64url")}:${encrypted.toString("base64url")}`;
+}
+
+export function decryptSecret(encoded: string): string | null {
+  try {
+    const parts = encoded.split(":");
+    if (parts.length !== 4 || parts[0] !== "v1" || !parts[1] || !parts[2] || !parts[3]) {
+      return null;
+    }
+    const key = deriveEncryptionKey();
+    const iv = Buffer.from(parts[1], "base64url");
+    const tag = Buffer.from(parts[2], "base64url");
+    const data = Buffer.from(parts[3], "base64url");
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
+async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), "utf8");
+  await fs.rename(tmpPath, filePath);
+}
+
+async function redisCommand(
+  restUrl: string,
+  restToken: string,
+  args: string[]
+): Promise<unknown> {
+  const base = restUrl.replace(/\/+$/, "");
+  const res = await fetch(base, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${restToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(args),
+    signal: AbortSignal.timeout(REDIS_TIMEOUT_MS)
+  });
+  if (!res.ok) {
+    throw new Error(`Storage request failed with HTTP ${res.status}`);
+  }
+  const payload = (await res.json()) as { result?: unknown; error?: string };
+  if (payload.error) {
+    throw new Error("Storage command rejected");
+  }
+  return payload.result;
+}
+
+const DEFAULT_NOTIFY_STATE: NotifyState = {
+  notifiedKeys: {},
+  expiryAlertedAt: null,
+  lastNotifiedAt: null
+};
+
+export function createStore(overrideDir?: string) {
+  const upstashUrl = !overrideDir ? process.env.UPSTASH_REDIS_REST_URL : undefined;
+  const upstashToken = !overrideDir ? process.env.UPSTASH_REDIS_REST_TOKEN : undefined;
+  const useRedis = Boolean(upstashUrl && upstashToken);
+
+  const dataDir = resolveDataDir(overrideDir);
+  const sessionPath = path.join(dataDir, "session.json");
+  const coursesPath = path.join(dataDir, "courses.json");
+  const webhookPath = path.join(dataDir, "webhook.json");
+  const notifyPath = path.join(dataDir, "notifications.json");
+
+  return {
+    dataDir,
+    backend: useRedis ? "upstash-redis" : "local-file",
+
+    async readSession(): Promise<string | null> {
+      if (useRedis && upstashUrl && upstashToken) {
+        const value = await redisCommand(upstashUrl, upstashToken, ["GET", "spectrum:session"]);
+        if (typeof value !== "string" || !value) return null;
+        return decryptSecret(value);
+      }
+      try {
+        const raw = await fs.readFile(sessionPath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<SessionFile>;
+        if (parsed.version !== 1 || typeof parsed.moodleSession !== "string" || !parsed.moodleSession) {
+          return null;
+        }
+        return parsed.moodleSession;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw new Error("Failed to read stored session file");
+      }
+    },
+
+    async writeSession(moodleSession: string): Promise<string> {
+      const updatedAt = new Date().toISOString();
+      if (useRedis && upstashUrl && upstashToken) {
+        await redisCommand(upstashUrl, upstashToken, ["SET", "spectrum:session", encryptSecret(moodleSession)]);
+        return updatedAt;
+      }
+      const payload: SessionFile = { version: 1, moodleSession, updatedAt };
+      await writeJsonAtomic(sessionPath, payload);
+      return updatedAt;
+    },
+
+    async deleteSession(): Promise<void> {
+      if (useRedis && upstashUrl && upstashToken) {
+        await redisCommand(upstashUrl, upstashToken, ["DEL", "spectrum:session"]);
+        return;
+      }
+      try {
+        await fs.unlink(sessionPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw new Error("Failed to delete stored session file");
+        }
+      }
+    },
+
+    async readCourses(): Promise<CourseEntry[]> {
+      if (useRedis && upstashUrl && upstashToken) {
+        const value = await redisCommand(upstashUrl, upstashToken, ["GET", "spectrum:courses"]);
+        if (typeof value !== "string" || !value) return [];
+        const parsed = JSON.parse(value) as Partial<CoursesFile>;
+        return parsed.version === 1 && Array.isArray(parsed.courses) ? parsed.courses : [];
+      }
+      try {
+        const raw = await fs.readFile(coursesPath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<CoursesFile>;
+        if (parsed.version !== 1 || !Array.isArray(parsed.courses)) return [];
+        return parsed.courses;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+        throw new Error("Failed to read stored courses file");
+      }
+    },
+
+    async writeCourses(courses: CourseEntry[]): Promise<void> {
+      const payload: CoursesFile = { version: 1, courses };
+      if (useRedis && upstashUrl && upstashToken) {
+        await redisCommand(upstashUrl, upstashToken, ["SET", "spectrum:courses", JSON.stringify(payload)]);
+        return;
+      }
+      await writeJsonAtomic(coursesPath, payload);
+    },
+
+    async readWebhookUrl(): Promise<string | null> {
+      if (useRedis && upstashUrl && upstashToken) {
+        const value = await redisCommand(upstashUrl, upstashToken, ["GET", "spectrum:webhook"]);
+        if (typeof value !== "string" || !value) return null;
+        return decryptSecret(value);
+      }
+      try {
+        const raw = await fs.readFile(webhookPath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<WebhookFile>;
+        if (parsed.version !== 1 || typeof parsed.webhookUrl !== "string" || !parsed.webhookUrl) {
+          return null;
+        }
+        return parsed.webhookUrl;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw new Error("Failed to read stored webhook file");
+      }
+    },
+
+    async writeWebhookUrl(webhookUrl: string): Promise<void> {
+      const updatedAt = new Date().toISOString();
+      if (useRedis && upstashUrl && upstashToken) {
+        await redisCommand(upstashUrl, upstashToken, ["SET", "spectrum:webhook", encryptSecret(webhookUrl)]);
+        return;
+      }
+      const payload: WebhookFile = { version: 1, webhookUrl, updatedAt };
+      await writeJsonAtomic(webhookPath, payload);
+    },
+
+    async deleteWebhookUrl(): Promise<void> {
+      if (useRedis && upstashUrl && upstashToken) {
+        await redisCommand(upstashUrl, upstashToken, ["DEL", "spectrum:webhook"]);
+        return;
+      }
+      try {
+        await fs.unlink(webhookPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw new Error("Failed to delete stored webhook file");
+        }
+      }
+    },
+
+    async readNotifyState(): Promise<NotifyState> {
+      if (useRedis && upstashUrl && upstashToken) {
+        const value = await redisCommand(upstashUrl, upstashToken, ["GET", "spectrum:notify"]);
+        if (typeof value !== "string" || !value) return { ...DEFAULT_NOTIFY_STATE, notifiedKeys: {} };
+        return pruneNotifyState(JSON.parse(value) as NotifyState);
+      }
+      try {
+        const raw = await fs.readFile(notifyPath, "utf8");
+        return pruneNotifyState(JSON.parse(raw) as NotifyState);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          return { ...DEFAULT_NOTIFY_STATE, notifiedKeys: {} };
+        }
+        throw new Error("Failed to read notification state file");
+      }
+    },
+
+    async writeNotifyState(state: NotifyState): Promise<void> {
+      const clean = pruneNotifyState(state);
+      if (useRedis && upstashUrl && upstashToken) {
+        await redisCommand(upstashUrl, upstashToken, ["SET", "spectrum:notify", JSON.stringify(clean)]);
+        return;
+      }
+      await writeJsonAtomic(notifyPath, clean);
+    }
+  };
+}
+
+export type Store = ReturnType<typeof createStore>;

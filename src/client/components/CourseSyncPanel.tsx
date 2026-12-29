@@ -1,0 +1,187 @@
+import { useState, type FormEvent } from "react";
+import type { CourseEntry } from "../../shared/types";
+import { IconAlert, IconPlus, IconSync, IconTrash } from "./Icons";
+import LatticeLoader from "./reactbits/LatticeLoader";
+import styles from "../styles.module.css";
+
+interface CourseSyncPanelProps {
+  courses: CourseEntry[];
+  warnings: string[];
+  busy: boolean;
+  sessionReady: boolean;
+  error: string | null;
+  onSync: () => Promise<void>;
+  onSaveCourses: (courses: CourseEntry[]) => Promise<boolean>;
+}
+
+export function CourseSyncPanel({
+  courses,
+  warnings,
+  busy,
+  sessionReady,
+  error,
+  onSync,
+  onSaveCourses
+}: CourseSyncPanelProps) {
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newUrl, setNewUrl] = useState("");
+
+  async function handleAddManual(e: FormEvent) {
+    e.preventDefault();
+    const courseName = newName.trim();
+    const attendanceUrl = newUrl.trim();
+    if (!courseName || !attendanceUrl) return;
+
+    const next: CourseEntry[] = [
+      ...courses,
+      {
+        id: `manual-${Date.now()}`,
+        courseName,
+        attendanceUrl,
+        source: "manual"
+      }
+    ];
+    const ok = await onSaveCourses(next);
+    if (ok) {
+      setNewName("");
+      setNewUrl("");
+    }
+  }
+
+  async function handleRemove(attendanceUrl: string) {
+    const next = courses.filter((c) => c.attendanceUrl !== attendanceUrl);
+    await onSaveCourses(next);
+  }
+
+  return (
+    <section className={styles.panel} aria-labelledby="courses-heading">
+      <div className={styles.rowBetween}>
+        <h2 id="courses-heading" className={styles.panelTitle}>
+          Tracked courses
+        </h2>
+        <span className={styles.monoMeta}>{courses.length} saved</span>
+      </div>
+
+      <p className={styles.helperText}>
+        Sync reads Attendance links from SPeCTRUM. Manual URLs stay intact across syncs.
+      </p>
+
+      <div className={styles.buttonGroup}>
+        <button
+          type="button"
+          disabled={busy || !sessionReady}
+          onClick={() => void onSync()}
+          className={styles.buttonSecondary}
+        >
+          <IconSync size={16} className={busy ? styles.spinIcon : undefined} />
+          <span>{busy ? "Syncing" : "Sync courses"}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setEditorOpen((prev) => !prev)}
+          className={styles.buttonGhost}
+          aria-expanded={editorOpen}
+        >
+          {editorOpen ? "Hide list" : "Edit manually"}
+        </button>
+      </div>
+
+      {busy && (
+        <div className={styles.loaderInlineBox} role="status">
+          <LatticeLoader
+            status="working"
+            pattern="ripple"
+            label="Syncing from SPeCTRUM"
+            color="#1D3B6E"
+            cellSize={5}
+            gap={2}
+            showTimer
+          />
+        </div>
+      )}
+
+      {error && (
+        <p role="alert" className={styles.errorBanner}>
+          <IconAlert size={16} className={styles.inlineIcon} />
+          <span>{error}</span>
+        </p>
+      )}
+
+      {warnings.length > 0 && (
+        <ul className={styles.warningList} aria-label="Sync warnings">
+          {warnings.map((w, idx) => (
+            <li key={idx}>{w}</li>
+          ))}
+        </ul>
+      )}
+
+      {editorOpen && (
+        <div className={styles.editorBlock}>
+          {courses.length === 0 ? (
+            <p className={styles.metaText}>No courses saved yet</p>
+          ) : (
+            <ul className={styles.courseList}>
+              {courses.map((course) => (
+                <li key={course.attendanceUrl} className={styles.courseListItem}>
+                  <div className={styles.courseListText}>
+                    <div className={styles.courseListTitleRow}>
+                      <span className={styles.courseListName}>{course.courseName}</span>
+                      <span className={styles.quietTag}>{course.source}</span>
+                    </div>
+                    <div className={styles.courseUrl}>{course.attendanceUrl}</div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleRemove(course.attendanceUrl)}
+                    className={styles.buttonSmall}
+                    aria-label={`Remove ${course.courseName}`}
+                  >
+                    <IconTrash size={16} />
+                    <span>Remove</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <form onSubmit={handleAddManual} className={styles.stackForm}>
+            <label htmlFor="manual-course-name" className={styles.fieldLabel}>
+              Course name
+            </label>
+            <input
+              id="manual-course-name"
+              type="text"
+              placeholder="WIA2005 Algorithm Design"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              disabled={busy}
+              className={styles.input}
+            />
+            <label htmlFor="manual-attendance-url" className={styles.fieldLabel}>
+              Attendance URL
+            </label>
+            <input
+              id="manual-attendance-url"
+              type="url"
+              placeholder="https://spectrum.um.edu.my/mod/attendance/view.php?id=..."
+              value={newUrl}
+              onChange={(e) => setNewUrl(e.target.value)}
+              disabled={busy}
+              className={styles.input}
+            />
+            <button
+              type="submit"
+              disabled={busy || !newName.trim() || !newUrl.trim()}
+              className={styles.buttonSecondary}
+            >
+              <IconPlus size={16} />
+              <span>Add URL</span>
+            </button>
+          </form>
+        </div>
+      )}
+    </section>
+  );
+}

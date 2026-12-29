@@ -1,0 +1,7 @@
+node_modules/
+dist/
+data/
+*.session.json
+.env
+.env.*
+tests/fixtures/live-*.html
