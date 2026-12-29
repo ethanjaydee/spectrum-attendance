@@ -1,6 +1,6 @@
 import { useMemo, useState, type FormEvent } from "react";
 import type { CourseEntry, DayOfWeek, TimetableSlot } from "../../shared/types";
-import { IconAlert, IconExternalLink, IconPlus, IconTrash } from "./Icons";
+import { IconAlert, IconExternalLink, IconPlus, IconSync, IconTrash } from "./Icons";
 import styles from "../styles.module.css";
 
 const DAYS: DayOfWeek[] = ["Mon", "Tue", "Wed", "Thu", "Fri"];
@@ -16,7 +16,9 @@ interface TimetablePanelProps {
   slots: TimetableSlot[];
   courses: CourseEntry[];
   busy: boolean;
+  sessionReady: boolean;
   error: string | null;
+  onSync: () => Promise<void>;
   onSaveSlots: (nextSlots: TimetableSlot[]) => Promise<boolean>;
 }
 
@@ -24,7 +26,9 @@ export function TimetablePanel({
   slots,
   courses,
   busy,
+  sessionReady,
   error,
+  onSync,
   onSaveSlots
 }: TimetablePanelProps) {
   const [formOpen, setFormOpen] = useState(false);
@@ -116,15 +120,26 @@ export function TimetablePanel({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setFormOpen((open) => !open)}
-          disabled={busy}
-          className={formOpen ? styles.buttonGhost : styles.buttonPrimary}
-        >
-          <IconPlus size={14} />
-          <span>{formOpen ? "Close form" : "Add class"}</span>
-        </button>
+        <div className={styles.headerActions}>
+          <button
+            type="button"
+            onClick={() => void onSync()}
+            disabled={!sessionReady || busy}
+            className={styles.buttonSecondary}
+          >
+            <IconSync size={14} className={busy ? styles.spin : undefined} />
+            <span>{busy ? "Syncing" : "Sync from SPeCTRUM"}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setFormOpen((open) => !open)}
+            disabled={busy}
+            className={formOpen ? styles.buttonGhost : styles.buttonPrimary}
+          >
+            <IconPlus size={14} />
+            <span>{formOpen ? "Close form" : "Add class"}</span>
+          </button>
+        </div>
       </div>
 
       {shownError && (

@@ -114,4 +114,5 @@ export interface TimetableSlot {
   courseName: string;
   location?: string;
   courseUrl?: string;
+  source?: "synced" | "manual";
 }

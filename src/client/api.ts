@@ -129,3 +129,9 @@ export function saveTimetable(slots: TimetableSlot[]): Promise<ApiResponse<Timet
     body: JSON.stringify({ slots })
   });
 }
+
+export function syncTimetable(): Promise<ApiResponse<TimetableSlot[]>> {
+  return request<TimetableSlot[]>("/api/timetable/sync", {
+    method: "POST"
+  });
+}

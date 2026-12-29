@@ -33,6 +33,7 @@ import {
   parseEnrolledCourses,
   parseSubmissionForm,
   parseSubmissionResult,
+  parseTimetableFromCalendar,
   parseUpcomingTasks
 } from "./parser.js";
 import {
@@ -308,7 +309,8 @@ function validateTimetableSlots(raw: unknown): TimetableSlot[] {
       endTime,
       courseName,
       location,
-      courseUrl
+      courseUrl,
+      source: slot.source === "synced" ? "synced" : "manual"
     });
   }
 
@@ -863,6 +865,50 @@ export function createRequestHandler(options: ServerOptions = {}) {
         const validated = validateTimetableSlots(body.slots);
         await store.writeTimetable(validated);
         sendOk<TimetableSlot[]>(res, validated);
+        return;
+      }
+
+      if (pathname === "/api/timetable/sync" && method === "POST") {
+        const token = requireToken(await store.readSession());
+        const { sesskey } = await spectrum.fetchDashboard(token);
+        if (!sesskey) {
+          throw new AppError("PARSE_ERROR", "Could not read SPeCTRUM session key for calendar", 502);
+        }
+
+        const mytParts = new Intl.DateTimeFormat("en-GB", {
+          timeZone: "Asia/Kuala_Lumpur",
+          year: "numeric",
+          month: "2-digit"
+        }).formatToParts(new Date());
+        const year = Number(mytParts.find((p) => p.type === "year")?.value ?? new Date().getUTCFullYear());
+        const month = Number(mytParts.find((p) => p.type === "month")?.value ?? new Date().getUTCMonth() + 1);
+
+        let calendarJson = await spectrum.fetchCalendarMonthAjax(token, sesskey, year, month);
+        let syncedSlots = parseTimetableFromCalendar(calendarJson);
+
+        if (syncedSlots.length === 0) {
+          const prevYear = month === 1 ? year - 1 : year;
+          const prevMonth = month === 1 ? 12 : month - 1;
+          calendarJson = await spectrum.fetchCalendarMonthAjax(token, sesskey, prevYear, prevMonth);
+          syncedSlots = parseTimetableFromCalendar(calendarJson);
+        }
+
+        const existing = await store.readTimetable();
+        const manualSlots = existing.filter((s) => s.source !== "synced");
+        const seenKeys = new Set(
+          manualSlots.map((s) => `${s.day}|${s.startTime}|${s.endTime}|${s.courseName.toLowerCase()}`)
+        );
+        const merged: TimetableSlot[] = [...manualSlots];
+        for (const slot of syncedSlots) {
+          const key = `${slot.day}|${slot.startTime}|${slot.endTime}|${slot.courseName.toLowerCase()}`;
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            merged.push(slot);
+          }
+        }
+
+        await store.writeTimetable(merged);
+        sendOk<TimetableSlot[]>(res, merged);
         return;
       }
 

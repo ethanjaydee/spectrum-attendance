@@ -576,4 +576,60 @@ describe("local proxy server", () => {
       data: [{ id: "s1", courseName: "WIX1001" }]
     });
   });
+
+  it("syncs weekly timetable from SPeCTRUM calendar while preserving manual slots", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+    await store.writeTimetable([
+      {
+        id: "manual-1",
+        day: "Fri",
+        startTime: "14:00",
+        endTime: "16:00",
+        courseName: "Custom Lab",
+        source: "manual"
+      }
+    ]);
+
+    const dashHtml = await readFixture("dashboard.html");
+    const ts = Math.floor(Date.UTC(2026, 11, 2, 1, 0) / 1000); // Wed 09:00 MYT
+    fetchMock
+      .mockResolvedValueOnce(new Response(dashHtml, { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              error: false,
+              data: {
+                weeks: [
+                  {
+                    days: [
+                      {
+                        events: [
+                          {
+                            id: 50,
+                            name: "Lecture OCC 4",
+                            modulename: "attendance",
+                            timestart: ts,
+                            timeduration: 7200,
+                            course: { id: 99, fullname: "WIX1003" }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]),
+          { status: 200 }
+        )
+      );
+
+    const res = await fetch(`${baseUrl}/api/timetable/sync`, { method: "POST" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok: true; data: Array<{ courseName: string; day: string; source?: string }> };
+    expect(body.data.some((s) => s.courseName === "Custom Lab" && s.source === "manual")).toBe(true);
+    expect(body.data.some((s) => s.courseName === "WIX1003" && s.day === "Wed" && s.source === "synced")).toBe(true);
+  });
 });

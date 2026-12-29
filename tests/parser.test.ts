@@ -9,6 +9,7 @@ import {
   parseEnrolledCourses,
   parseSubmissionForm,
   parseSubmissionResult,
+  parseTimetableFromCalendar,
   parseUpcomingTasks
 } from "../src/server/parser.js";
 
@@ -190,6 +191,74 @@ describe("parser", () => {
       courseName: "WIX1001",
       activityName: "assign",
       url: "https://spectrum.um.edu.my/course/view.php?id=10"
+    });
+  });
+
+  it("parses weekly timetable slots from SPeCTRUM calendar monthly JSON in MYT", () => {
+    // 2026-12-01 02:00 UTC = Tue 10:00 MYT, 2h duration => 10:00-12:00
+    // 2026-12-08 02:00 UTC = Tue 10:00 MYT (duplicate weekly occurrence)
+    const week1Ts = Math.floor(Date.UTC(2026, 11, 1, 2, 0) / 1000);
+    const week2Ts = Math.floor(Date.UTC(2026, 11, 8, 2, 0) / 1000);
+    const ajaxJson = JSON.stringify([
+      {
+        error: false,
+        data: {
+          weeks: [
+            {
+              days: [
+                {
+                  events: [
+                    {
+                      id: 1,
+                      name: "Tutorial OCC 1 &#38; 1M",
+                      modulename: "attendance",
+                      timestart: week1Ts,
+                      timeduration: 7200,
+                      course: { id: 42, fullname: "WIA1007 DATA SCIENCE" }
+                    },
+                    {
+                      id: 2,
+                      name: "Assignment due",
+                      modulename: "assign",
+                      timestart: week1Ts,
+                      timeduration: 3600,
+                      course: { id: 42, fullname: "WIA1007 DATA SCIENCE" }
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              days: [
+                {
+                  events: [
+                    {
+                      id: 3,
+                      name: "Tutorial OCC 1 &#38; 1M",
+                      modulename: "attendance",
+                      timestart: week2Ts,
+                      timeduration: 7200,
+                      course: { id: 42, fullname: "WIA1007 DATA SCIENCE" }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]);
+
+    const slots = parseTimetableFromCalendar(ajaxJson);
+    expect(slots).toHaveLength(1);
+    expect(slots[0]).toMatchObject({
+      day: "Tue",
+      startTime: "10:00",
+      endTime: "12:00",
+      courseName: "WIA1007 DATA SCIENCE",
+      location: "Tutorial OCC 1 & 1M",
+      courseUrl: "https://spectrum.um.edu.my/course/view.php?id=42",
+      source: "synced"
     });
   });
 });

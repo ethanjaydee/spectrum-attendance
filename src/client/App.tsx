@@ -28,6 +28,7 @@ import {
   saveWebhook,
   submitAttendance,
   syncCourses,
+  syncTimetable,
   testWebhook
 } from "./api";
 import { AttendanceList } from "./components/AttendanceList";
@@ -77,6 +78,7 @@ export function App() {
   const [timetable, setTimetable] = useState<TimetableSlot[]>([]);
   const [timetableBusy, setTimetableBusy] = useState(false);
   const [timetableError, setTimetableError] = useState<string | null>(null);
+  const timetableSyncedOnce = useRef(false);
 
   const [webhook, setWebhook] = useState<WebhookStatus>({
     configured: false,
@@ -404,6 +406,25 @@ export function App() {
     return true;
   }
 
+  const handleSyncTimetable = useCallback(async () => {
+    timetableSyncedOnce.current = true;
+    setTimetableBusy(true);
+    setTimetableError(null);
+    const res = await syncTimetable();
+    setTimetableBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") {
+        setAuth({ authRequired: true, authenticated: false });
+      } else if (res.error.code === "SESSION_EXPIRED" || res.error.code === "SESSION_MISSING") {
+        markSessionExpired(res.error.message);
+      } else {
+        setTimetableError(res.error.message);
+      }
+      return;
+    }
+    setTimetable(res.data);
+  }, [markSessionExpired]);
+
   async function handleSubmitAttendance(
     submitUrl: string,
     statusId: string,
@@ -431,6 +452,19 @@ export function App() {
       void handleRefreshTasks();
     }
   }, [view, activeTab, sessionReady, tasksLoaded, tasksBusy, handleRefreshTasks]);
+
+  useEffect(() => {
+    if (
+      view === "dashboard" &&
+      activeTab === "timetable" &&
+      sessionReady &&
+      timetable.length === 0 &&
+      !timetableSyncedOnce.current &&
+      !timetableBusy
+    ) {
+      void handleSyncTimetable();
+    }
+  }, [view, activeTab, sessionReady, timetable.length, timetableBusy, handleSyncTimetable]);
 
   const navChipLabel = locked
     ? "LOCKED"
@@ -704,7 +738,9 @@ export function App() {
                 slots={timetable}
                 courses={courses}
                 busy={timetableBusy}
+                sessionReady={sessionReady}
                 error={timetableError}
+                onSync={handleSyncTimetable}
                 onSaveSlots={handleSaveTimetable}
               />
             ) : (
