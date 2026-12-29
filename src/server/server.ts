@@ -12,6 +12,9 @@ import type {
   AutoAttendRecord,
   CourseAttendanceResult,
   CourseEntry,
+  DayOfWeek,
+  MayaTimetable,
+  MayaTimetableSlot,
   NotifyCheckResponse,
   OpenSession,
   SessionStatus,
@@ -30,6 +33,8 @@ import {
 } from "./discord.js";
 import {
   AppError,
+  filterCoursesByMaya,
+  normalizeOcc,
   parseAttendanceTable,
   parseCourseAttendanceLinks,
   parseEnrolledCourses,
@@ -81,13 +86,17 @@ function isLocalHostname(hostname: string): boolean {
   return hostname === "127.0.0.1" || hostname === "localhost";
 }
 
-function isExtensionSessionSync(
+function isExtensionSyncRequest(
   req: http.IncomingMessage,
   pathname: string,
   method: string
 ): boolean {
   const origin = req.headers.origin ?? "";
-  return pathname === "/api/session" && method === "PUT" && origin.startsWith("chrome-extension://");
+  return (
+    method === "PUT" &&
+    (pathname === "/api/session" || pathname === "/api/maya") &&
+    origin.startsWith("chrome-extension://")
+  );
 }
 
 function isAllowedRequestHost(
@@ -290,6 +299,62 @@ async function submitAttendanceSession(
     submitted: true,
     recordedStatus: outcome.recordedStatus ?? "Recorded"
   };
+}
+
+const VALID_DAYS = new Set<DayOfWeek>(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
+
+function validateMayaSlots(raw: unknown): MayaTimetableSlot[] {
+  if (!Array.isArray(raw)) {
+    throw new AppError("VALIDATION_ERROR", "slots must be an array", 400);
+  }
+  const seen = new Set<string>();
+  const validated: MayaTimetableSlot[] = [];
+
+  for (const item of raw) {
+    if (!item || typeof item !== "object") {
+      throw new AppError("VALIDATION_ERROR", "Each MAYA slot must be an object", 400);
+    }
+    const slot = item as Partial<MayaTimetableSlot>;
+    const courseCode = typeof slot.courseCode === "string" ? slot.courseCode.trim().toUpperCase() : "";
+    const occRaw = typeof slot.occ === "string" ? slot.occ.trim() : "";
+    const occ = normalizeOcc(occRaw);
+    const day = typeof slot.day === "string" ? (slot.day.trim() as DayOfWeek) : ("" as DayOfWeek);
+    const startTime = typeof slot.startTime === "string" ? slot.startTime.trim() : "";
+    const endTime = typeof slot.endTime === "string" ? slot.endTime.trim() : "";
+
+    if (!courseCode || !/^[A-Z]{2,4}\d{4}$/.test(courseCode)) {
+      throw new AppError("VALIDATION_ERROR", "Each slot needs a valid courseCode (e.g. WIX1002)", 400);
+    }
+    if (!occ) {
+      throw new AppError("VALIDATION_ERROR", "Each slot needs an occurrence (occ)", 400);
+    }
+    if (!VALID_DAYS.has(day)) {
+      throw new AppError("VALIDATION_ERROR", "Each slot day must be Mon, Tue, Wed, Thu, Fri, Sat, or Sun", 400);
+    }
+    if (!/^\d{2}:\d{2}$/.test(startTime) || !/^\d{2}:\d{2}$/.test(endTime)) {
+      throw new AppError("VALIDATION_ERROR", "startTime and endTime must use HH:MM format", 400);
+    }
+
+    const key = `${courseCode}|${occ}|${day}|${startTime}|${endTime}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    validated.push({
+      id: typeof slot.id === "string" && slot.id.trim() ? slot.id.trim() : key,
+      courseCode,
+      courseName: typeof slot.courseName === "string" && slot.courseName.trim() ? slot.courseName.trim() : undefined,
+      occ,
+      day,
+      startTime,
+      endTime,
+      activityType:
+        typeof slot.activityType === "string" && slot.activityType.trim() ? slot.activityType.trim() : undefined,
+      location: typeof slot.location === "string" && slot.location.trim() ? slot.location.trim() : undefined,
+      lecturer: typeof slot.lecturer === "string" && slot.lecturer.trim() ? slot.lecturer.trim() : undefined
+    });
+  }
+
+  return validated;
 }
 
 function validateCourseEntries(raw: unknown): CourseEntry[] {
@@ -705,7 +770,7 @@ export function createRequestHandler(options: ServerOptions = {}) {
     const pathname = requestUrl.pathname;
     const method = req.method ?? "GET";
 
-    if (!isAllowedRequestHost(req, isVercel, isExtensionSessionSync(req, pathname, method))) {
+    if (!isAllowedRequestHost(req, isVercel, isExtensionSyncRequest(req, pathname, method))) {
       res.writeHead(403, { "Content-Type": "text/plain" });
       res.end("Forbidden host or origin");
       return;
@@ -791,8 +856,8 @@ export function createRequestHandler(options: ServerOptions = {}) {
         const cookies = parseCookies(req.headers.cookie);
         const cookieOk = verifyAuthToken(cookies[AUTH_COOKIE_NAME], appSecret);
         const bearerOk =
-          pathname === "/api/session" &&
           method === "PUT" &&
+          (pathname === "/api/session" || pathname === "/api/maya") &&
           safeEqual(req.headers.authorization ?? "", `Bearer ${appSecret}`);
         if (!cookieOk && !bearerOk) {
           throw new AppError("UNAUTHORIZED", "Authentication required; unlock the desk first", 401);
@@ -934,6 +999,30 @@ export function createRequestHandler(options: ServerOptions = {}) {
         return;
       }
 
+      if (pathname === "/api/maya" && method === "GET") {
+        const maya = await store.readMaya();
+        sendOk<MayaTimetable>(res, maya);
+        return;
+      }
+
+      if (pathname === "/api/maya" && method === "PUT") {
+        const body = (await readJsonBody(req)) as { slots?: unknown };
+        const slots = validateMayaSlots(body.slots);
+        const timetable: MayaTimetable = {
+          slots,
+          syncedAt: new Date().toISOString()
+        };
+        await store.writeMaya(timetable);
+        sendOk<MayaTimetable>(res, timetable);
+        return;
+      }
+
+      if (pathname === "/api/maya" && method === "DELETE") {
+        await store.deleteMaya();
+        sendOk<MayaTimetable>(res, { slots: [], syncedAt: null });
+        return;
+      }
+
       if (pathname === "/api/courses" && method === "GET") {
         const courses = await store.readCourses();
         sendOk<CourseEntry[]>(res, courses);
@@ -1011,9 +1100,12 @@ export function createRequestHandler(options: ServerOptions = {}) {
           }
         }
 
-        const merged = [...manualEntries, ...syncedMap.values()];
+        const maya = await store.readMaya();
+        const { kept, filteredOut } = filterCoursesByMaya([...syncedMap.values()], maya.slots);
+
+        const merged = [...manualEntries, ...kept];
         await store.writeCourses(merged);
-        sendOk<SyncCoursesResponse>(res, { courses: merged, warnings });
+        sendOk<SyncCoursesResponse>(res, { courses: merged, warnings, filteredOut });
         return;
       }
 

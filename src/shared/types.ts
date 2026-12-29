@@ -66,6 +66,7 @@ export interface SubmitAttendanceResponse {
 export interface SyncCoursesResponse {
   courses: CourseEntry[];
   warnings: string[];
+  filteredOut?: CourseEntry[];
 }
 
 export interface AuthStatus {
@@ -124,4 +125,24 @@ export interface UpcomingTask {
 export interface TasksResponse {
   tasks: UpcomingTask[];
   fetchedAt: string;
+}
+
+export type DayOfWeek = "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun";
+
+export interface MayaTimetableSlot {
+  id: string;
+  courseCode: string;
+  courseName?: string;
+  occ: string;
+  day: DayOfWeek;
+  startTime: string;
+  endTime: string;
+  activityType?: string;
+  location?: string;
+  lecturer?: string;
+}
+
+export interface MayaTimetable {
+  slots: MayaTimetableSlot[];
+  syncedAt: string | null;
 }

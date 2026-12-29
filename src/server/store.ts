@@ -1,7 +1,13 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { AutoAttendConfig, AutoAttendRecord, CourseEntry } from "../shared/types.js";
+import type {
+  AutoAttendConfig,
+  AutoAttendRecord,
+  CourseEntry,
+  MayaTimetable,
+  MayaTimetableSlot
+} from "../shared/types.js";
 
 interface SessionFile {
   version: 1;
@@ -130,6 +136,25 @@ const DEFAULT_AUTO_ATTEND: AutoAttendConfig = {
   recentRuns: []
 };
 
+const DEFAULT_MAYA: MayaTimetable = {
+  slots: [],
+  syncedAt: null
+};
+
+function normalizeMaya(raw: unknown): MayaTimetable {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_MAYA, slots: [] };
+  }
+  const parsed = raw as Partial<MayaTimetable>;
+  const slots = Array.isArray(parsed.slots)
+    ? (parsed.slots.filter((s) => s && typeof s === "object") as MayaTimetableSlot[])
+    : [];
+  return {
+    slots,
+    syncedAt: typeof parsed.syncedAt === "string" ? parsed.syncedAt : null
+  };
+}
+
 function normalizeAutoAttend(raw: unknown): AutoAttendConfig {
   if (!raw || typeof raw !== "object") {
     return { ...DEFAULT_AUTO_ATTEND, recentRuns: [] };
@@ -160,6 +185,7 @@ export function createStore(overrideDir?: string) {
   const webhookPath = path.join(dataDir, "webhook.json");
   const notifyPath = path.join(dataDir, "notifications.json");
   const autoAttendPath = path.join(dataDir, "auto-attend.json");
+  const mayaPath = path.join(dataDir, "maya.json");
 
   return {
     dataDir,
@@ -329,6 +355,46 @@ export function createStore(overrideDir?: string) {
         return;
       }
       await writeJsonAtomic(autoAttendPath, clean);
+    },
+
+    async readMaya(): Promise<MayaTimetable> {
+      if (useRedis && upstashUrl && upstashToken) {
+        const value = await redisCommand(upstashUrl, upstashToken, ["GET", "spectrum:maya"]);
+        if (typeof value !== "string" || !value) return { ...DEFAULT_MAYA, slots: [] };
+        return normalizeMaya(JSON.parse(value));
+      }
+      try {
+        const raw = await fs.readFile(mayaPath, "utf8");
+        return normalizeMaya(JSON.parse(raw));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          return { ...DEFAULT_MAYA, slots: [] };
+        }
+        throw new Error("Failed to read MAYA timetable file");
+      }
+    },
+
+    async writeMaya(timetable: MayaTimetable): Promise<void> {
+      const clean = normalizeMaya(timetable);
+      if (useRedis && upstashUrl && upstashToken) {
+        await redisCommand(upstashUrl, upstashToken, ["SET", "spectrum:maya", JSON.stringify(clean)]);
+        return;
+      }
+      await writeJsonAtomic(mayaPath, clean);
+    },
+
+    async deleteMaya(): Promise<void> {
+      if (useRedis && upstashUrl && upstashToken) {
+        await redisCommand(upstashUrl, upstashToken, ["DEL", "spectrum:maya"]);
+        return;
+      }
+      try {
+        await fs.unlink(mayaPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw new Error("Failed to delete MAYA timetable file");
+        }
+      }
     }
   };
 }

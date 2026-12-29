@@ -4,18 +4,22 @@ import type {
   AutoAttendConfig,
   CourseAttendanceResult,
   CourseEntry,
+  MayaTimetable,
+  MayaTimetableSlot,
   NotifyCheckResponse,
   SessionStatus,
   UpcomingTask,
   WebhookStatus
 } from "../shared/types";
 import {
+  clearMaya,
   clearSession,
   clearWebhook,
   getAttendance,
   getAuthStatus,
   getAutoAttend,
   getCourses,
+  getMaya,
   getSession,
   getTasks,
   getWebhook,
@@ -25,6 +29,7 @@ import {
   runNotifyCheck,
   saveAutoAttend,
   saveCourses,
+  saveMaya,
   saveSession,
   saveWebhook,
   submitAttendance,
@@ -39,11 +44,12 @@ import { BrandMark, IconAlert } from "./components/Icons";
 import { LandingPage } from "./components/LandingPage";
 import { SessionBar } from "./components/SessionBar";
 import { TasksPanel } from "./components/TasksPanel";
+import { TimetablePanel } from "./components/TimetablePanel";
 import { WebhookPanel } from "./components/WebhookPanel";
 import styles from "./styles.module.css";
 
 type ViewMode = "overview" | "dashboard";
-type DashboardTab = "attendance" | "tasks" | "courses";
+type DashboardTab = "attendance" | "timetable" | "tasks" | "courses";
 
 function readViewFromHash(): ViewMode {
   return window.location.hash === "#dashboard" ? "dashboard" : "overview";
@@ -69,6 +75,10 @@ export function App() {
   const [manualCookie, setManualCookie] = useState("");
   const [courses, setCourses] = useState<CourseEntry[]>([]);
   const [syncWarnings, setSyncWarnings] = useState<string[]>([]);
+  const [filteredOutCourses, setFilteredOutCourses] = useState<CourseEntry[]>([]);
+  const [maya, setMaya] = useState<MayaTimetable>({ slots: [], syncedAt: null });
+  const [mayaBusy, setMayaBusy] = useState(false);
+  const [mayaError, setMayaError] = useState<string | null>(null);
   const [results, setResults] = useState<CourseAttendanceResult[]>([]);
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
 
@@ -148,11 +158,12 @@ export function App() {
   }, [view]);
 
   const loadProtectedState = useCallback(async () => {
-    const [sessRes, coursesRes, webhookRes, autoRes] = await Promise.all([
+    const [sessRes, coursesRes, webhookRes, autoRes, mayaRes] = await Promise.all([
       getSession(false),
       getCourses(),
       getWebhook(),
-      getAutoAttend()
+      getAutoAttend(),
+      getMaya()
     ]);
     if (sessRes.ok) {
       setSession(sessRes.data);
@@ -168,6 +179,8 @@ export function App() {
     else setWebhookError(webhookRes.error.message);
     if (autoRes.ok) setAutoAttend(autoRes.data);
     else setAutoAttendError(autoRes.error.message);
+    if (mayaRes.ok) setMaya(mayaRes.data);
+    else setMayaError(mayaRes.error.message);
     setSessionLoaded(true);
   }, []);
 
@@ -443,6 +456,45 @@ export function App() {
     }
     setCourses(res.data.courses);
     setSyncWarnings(res.data.warnings);
+    setFilteredOutCourses(res.data.filteredOut ?? []);
+  }
+
+  async function handleRestoreCourse(course: CourseEntry): Promise<void> {
+    const restored: CourseEntry = { ...course, source: "manual" };
+    const next = courses.some((c) => c.attendanceUrl === course.attendanceUrl)
+      ? courses
+      : [...courses, restored];
+    const ok = await handleSaveCourses(next);
+    if (ok) {
+      setFilteredOutCourses((prev) => prev.filter((c) => c.attendanceUrl !== course.attendanceUrl));
+    }
+  }
+
+  async function handleSaveMayaSlots(slots: MayaTimetableSlot[]): Promise<boolean> {
+    setMayaBusy(true);
+    setMayaError(null);
+    const res = await saveMaya(slots);
+    setMayaBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") setAuth({ authRequired: true, authenticated: false });
+      setMayaError(res.error.message);
+      return false;
+    }
+    setMaya(res.data);
+    return true;
+  }
+
+  async function handleClearMaya(): Promise<void> {
+    setMayaBusy(true);
+    setMayaError(null);
+    const res = await clearMaya();
+    setMayaBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") setAuth({ authRequired: true, authenticated: false });
+      setMayaError(res.error.message);
+      return;
+    }
+    setMaya(res.data);
   }
 
   async function handleSaveCourses(nextCourses: CourseEntry[]): Promise<boolean> {
@@ -518,6 +570,7 @@ export function App() {
   const sessionReady = !locked && session.configured && session.valid;
   const openSessionCount = results.reduce((sum, item) => sum + item.openSessions.length, 0);
   const uniqueCourseCount = new Set(courses.map((c) => c.courseUrl ?? c.courseName.toLowerCase())).size;
+  const mayaCourseCount = new Set(maya.slots.map((s) => s.courseCode.toUpperCase())).size;
 
   useEffect(() => {
     if (view === "dashboard" && activeTab === "tasks" && sessionReady && !tasksLoaded && !tasksBusy) {
@@ -790,6 +843,16 @@ export function App() {
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={activeTab === "timetable"}
+                  onClick={() => setActiveTab("timetable")}
+                  className={`${styles.tabButton} ${activeTab === "timetable" ? styles.tabButtonActive : ""}`}
+                >
+                  <span>Timetable</span>
+                  {maya.slots.length > 0 && <span className={styles.tabCount}>{maya.slots.length}</span>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={activeTab === "tasks"}
                   onClick={() => setActiveTab("tasks")}
                   className={`${styles.tabButton} ${activeTab === "tasks" ? styles.tabButtonActive : ""}`}
@@ -860,11 +923,14 @@ export function App() {
                   <CourseSyncPanel
                     courses={courses}
                     warnings={syncWarnings}
+                    mayaCourseCount={mayaCourseCount}
+                    filteredOut={filteredOutCourses}
                     busy={coursesBusy}
                     sessionReady={sessionReady}
                     error={coursesError}
                     onSync={handleSyncCourses}
                     onSaveCourses={handleSaveCourses}
+                    onRestoreCourse={handleRestoreCourse}
                   />
 
                   <AutoAttendPanel
@@ -905,6 +971,14 @@ export function App() {
                   />
                 </div>
               </div>
+            ) : activeTab === "timetable" ? (
+              <TimetablePanel
+                timetable={maya}
+                busy={mayaBusy}
+                error={mayaError}
+                onSaveSlots={handleSaveMayaSlots}
+                onClear={handleClearMaya}
+              />
             ) : activeTab === "tasks" ? (
               <TasksPanel
                 tasks={tasks}

@@ -4,6 +4,8 @@ import type {
   AuthStatus,
   AutoAttendConfig,
   CourseEntry,
+  MayaTimetable,
+  MayaTimetableSlot,
   NotifyCheckResponse,
   SessionStatus,
   SubmitAttendanceRequest,
@@ -132,4 +134,19 @@ export function submitAttendance(
 
 export function getTasks(): Promise<ApiResponse<TasksResponse>> {
   return request<TasksResponse>("/api/tasks");
+}
+
+export function getMaya(): Promise<ApiResponse<MayaTimetable>> {
+  return request<MayaTimetable>("/api/maya");
+}
+
+export function saveMaya(slots: MayaTimetableSlot[]): Promise<ApiResponse<MayaTimetable>> {
+  return request<MayaTimetable>("/api/maya", {
+    method: "PUT",
+    body: JSON.stringify({ slots })
+  });
+}
+
+export function clearMaya(): Promise<ApiResponse<MayaTimetable>> {
+  return request<MayaTimetable>("/api/maya", { method: "DELETE" });
 }

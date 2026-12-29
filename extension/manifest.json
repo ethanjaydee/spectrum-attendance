@@ -6,6 +6,7 @@
   "permissions": ["cookies", "storage"],
   "host_permissions": [
     "https://spectrum.um.edu.my/*",
+    "https://maya.um.edu.my/*",
     "https://*.vercel.app/*",
     "http://127.0.0.1/*",
     "http://localhost/*"
@@ -17,6 +18,11 @@
     {
       "matches": ["https://spectrum.um.edu.my/my/*"],
       "js": ["content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://maya.um.edu.my/*"],
+      "js": ["maya-content.js"],
       "run_at": "document_idle"
     }
   ],

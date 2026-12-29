@@ -7,21 +7,27 @@ import styles from "../styles.module.css";
 interface CourseSyncPanelProps {
   courses: CourseEntry[];
   warnings: string[];
+  mayaCourseCount?: number;
+  filteredOut?: CourseEntry[];
   busy: boolean;
   sessionReady: boolean;
   error: string | null;
   onSync: () => Promise<void>;
   onSaveCourses: (courses: CourseEntry[]) => Promise<boolean>;
+  onRestoreCourse?: (course: CourseEntry) => Promise<void>;
 }
 
 export function CourseSyncPanel({
   courses,
   warnings,
+  mayaCourseCount = 0,
+  filteredOut = [],
   busy,
   sessionReady,
   error,
   onSync,
-  onSaveCourses
+  onSaveCourses,
+  onRestoreCourse
 }: CourseSyncPanelProps) {
   const [editorOpen, setEditorOpen] = useState(false);
   const [newName, setNewName] = useState("");
@@ -66,6 +72,12 @@ export function CourseSyncPanel({
       <p className={styles.helperText}>
         Sync reads Attendance links from SPeCTRUM. Manual URLs stay intact across syncs.
       </p>
+
+      {mayaCourseCount > 0 && (
+        <p className={styles.metaText}>
+          MAYA filter active: {mayaCourseCount} {mayaCourseCount === 1 ? "course" : "courses"}
+        </p>
+      )}
 
       <div className={styles.buttonPair}>
         <button
@@ -114,6 +126,33 @@ export function CourseSyncPanel({
             <li key={idx}>{w}</li>
           ))}
         </ul>
+      )}
+
+      {filteredOut.length > 0 && onRestoreCourse && (
+        <details className={styles.connectDetails}>
+          <summary className={styles.connectSummary}>
+            Filtered out {filteredOut.length} other-OCC/unregistered {filteredOut.length === 1 ? "link" : "links"}
+          </summary>
+          <ul className={styles.courseList}>
+            {filteredOut.map((course) => (
+              <li key={course.attendanceUrl} className={styles.courseListItem}>
+                <div className={styles.courseListText}>
+                  <span className={styles.courseListName} title={course.courseName}>
+                    {course.courseName}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onRestoreCourse(course)}
+                  className={styles.buttonSmall}
+                >
+                  Restore
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
 
       {editorOpen && (

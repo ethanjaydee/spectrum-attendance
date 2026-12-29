@@ -3,7 +3,10 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AppError,
+  extractCourseCode,
+  extractOccTokens,
   extractSesskey,
+  filterCoursesByMaya,
   parseAttendanceTable,
   parseCourseAttendanceLinks,
   parseEnrolledCourses,
@@ -191,5 +194,64 @@ describe("parser", () => {
       activityName: "assign",
       url: "https://spectrum.um.edu.my/course/view.php?id=10"
     });
+  });
+
+  it("extracts UM course codes and OCC tokens including multi-OCC labels", () => {
+    expect(extractCourseCode("WIX1002 FUNDAMENTALS OF PROGRAMMING — Attendance OCC4")).toBe("WIX1002");
+    expect(extractCourseCode("No code here")).toBeNull();
+
+    expect(extractOccTokens("Attendance OCC4 (Tuesday 11am - 2pm)")).toEqual(["4"]);
+    expect(extractOccTokens("Attendance OCC 07- Dr Adeleh")).toEqual(["7"]);
+    expect(extractOccTokens("Tutorial Attendance OCC 1 & 1M 15:00 - 16:00")).toEqual(["1", "1M"]);
+    expect(extractOccTokens("Occurrence: 05")).toEqual(["5"]);
+    expect(extractOccTokens("Lecture Attendance")).toEqual([]);
+  });
+
+  it("filters SPeCTRUM courses by MAYA course code and OCC while keeping shared lectures", () => {
+    const courses = [
+      {
+        id: "1",
+        courseName: "WIX1002 FUNDAMENTALS OF PROGRAMMING — Lecture Attendance",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=1",
+        source: "synced" as const
+      },
+      {
+        id: "2",
+        courseName: "WIX1002 FUNDAMENTALS OF PROGRAMMING — Attendance OCC4 (Dr Atif)",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=2",
+        source: "synced" as const
+      },
+      {
+        id: "3",
+        courseName: "WIX1002 FUNDAMENTALS OF PROGRAMMING — Attendance OCC 7- Dr Adeleh",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=3",
+        source: "synced" as const
+      },
+      {
+        id: "4",
+        courseName: "WIA1007 INTRODUCTION TO DATA SCIENCE — Tutorial Attendance OCC 1 & 1M",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=4",
+        source: "synced" as const
+      },
+      {
+        id: "5",
+        courseName: "WIX9999 UNREGISTERED COURSE — Attendance",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=5",
+        source: "synced" as const
+      }
+    ];
+
+    const slots = [
+      { id: "a", courseCode: "WIX1002", occ: "4", day: "Tue" as const, startTime: "08:00", endTime: "11:00" },
+      { id: "b", courseCode: "WIA1007", occ: "1M", day: "Wed" as const, startTime: "12:00", endTime: "14:00" }
+    ];
+
+    const { kept, filteredOut } = filterCoursesByMaya(courses, slots);
+    expect(kept.map((c) => c.id)).toEqual(["1", "2", "4"]);
+    expect(filteredOut.map((c) => c.id)).toEqual(["3", "5"]);
+
+    const unfiltered = filterCoursesByMaya(courses, []);
+    expect(unfiltered.kept).toHaveLength(5);
+    expect(unfiltered.filteredOut).toHaveLength(0);
   });
 });

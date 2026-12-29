@@ -11,6 +11,7 @@ const accessSecretEl = document.getElementById("accessSecret");
 const autoSyncEl = document.getElementById("autoSync");
 const saveBtn = document.getElementById("saveBtn");
 const syncBtn = document.getElementById("syncBtn");
+const syncMayaBtn = document.getElementById("syncMayaBtn");
 const statusEl = document.getElementById("status");
 
 function setStatus(text, kind = "") {
@@ -63,6 +64,29 @@ syncBtn.addEventListener("click", async () => {
       setStatus(`Synced (${ts})`, "ok");
     } else {
       setStatus((res && res.error) || "Sync failed.", "err");
+    }
+  });
+});
+
+syncMayaBtn.addEventListener("click", async () => {
+  syncMayaBtn.disabled = true;
+  setStatus("Reading MAYA timetable...");
+  await chrome.storage.local.set({
+    appUrl: appUrlEl.value.trim().replace(/\/+$/, ""),
+    accessSecret: accessSecretEl.value.trim(),
+    autoSync: autoSyncEl.checked
+  });
+
+  chrome.runtime.sendMessage({ type: "SYNC_MAYA" }, (res) => {
+    syncMayaBtn.disabled = false;
+    if (chrome.runtime.lastError) {
+      setStatus(chrome.runtime.lastError.message, "err");
+      return;
+    }
+    if (res && res.ok) {
+      setStatus(`Synced ${res.count} MAYA slot(s).`, "ok");
+    } else {
+      setStatus((res && res.error) || "MAYA sync failed.", "err");
     }
   });
 });

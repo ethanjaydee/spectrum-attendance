@@ -1,6 +1,12 @@
 // shortcut: provisional Moodle 4.x mod_attendance selectors, update after live spectrum.um.edu.my HTML capture
 import * as cheerio from "cheerio";
-import type { ApiErrorCode, AttendanceStatusOption, CourseEntry, UpcomingTask } from "../shared/types.js";
+import type {
+  ApiErrorCode,
+  AttendanceStatusOption,
+  CourseEntry,
+  MayaTimetableSlot,
+  UpcomingTask
+} from "../shared/types.js";
 
 export const SPECTRUM_ORIGIN = "https://spectrum.um.edu.my";
 
@@ -413,4 +419,79 @@ export function parseUpcomingTasks(ajaxJson: string): UpcomingTask[] {
 
   tasks.sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt));
   return tasks;
+}
+
+export function extractCourseCode(text: string): string | null {
+  const match = /\b([A-Z]{2,4}\d{4})\b/i.exec(text);
+  return match?.[1] ? match[1].toUpperCase() : null;
+}
+
+export function normalizeOcc(raw: string): string {
+  const trimmed = raw.trim().toUpperCase();
+  return trimmed.replace(/^0+(?=\d)/, "");
+}
+
+export function extractOccTokens(text: string): string[] {
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  const regex =
+    /\b(?:occ(?:urrence)?)\s*[:#-]?\s*([0-9]+[A-Za-z]?(?:\s*(?:&|,|\/|\band\b)\s*[0-9]+[A-Za-z]?)*)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const group = match[1] ?? "";
+    for (const part of group.split(/\s*(?:&|,|\/|\band\b)\s*/i)) {
+      const norm = normalizeOcc(part);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        tokens.push(norm);
+      }
+    }
+  }
+  return tokens;
+}
+
+export function filterCoursesByMaya(
+  syncedCourses: CourseEntry[],
+  slots: MayaTimetableSlot[]
+): { kept: CourseEntry[]; filteredOut: CourseEntry[] } {
+  if (slots.length === 0) {
+    return { kept: syncedCourses, filteredOut: [] };
+  }
+
+  const byCourse = new Map<string, Set<string>>();
+  for (const slot of slots) {
+    const code = slot.courseCode.trim().toUpperCase();
+    if (!code) continue;
+    let occs = byCourse.get(code);
+    if (!occs) {
+      occs = new Set<string>();
+      byCourse.set(code, occs);
+    }
+    const normOcc = normalizeOcc(slot.occ);
+    if (normOcc) occs.add(normOcc);
+  }
+
+  const kept: CourseEntry[] = [];
+  const filteredOut: CourseEntry[] = [];
+
+  for (const course of syncedCourses) {
+    const code = extractCourseCode(course.courseName);
+    if (!code) {
+      filteredOut.push(course);
+      continue;
+    }
+    const allowedOccs = byCourse.get(code);
+    if (!allowedOccs) {
+      filteredOut.push(course);
+      continue;
+    }
+    const occTokens = extractOccTokens(course.courseName);
+    if (occTokens.length === 0 || occTokens.some((token) => allowedOccs.has(token))) {
+      kept.push(course);
+    } else {
+      filteredOut.push(course);
+    }
+  }
+
+  return { kept, filteredOut };
 }

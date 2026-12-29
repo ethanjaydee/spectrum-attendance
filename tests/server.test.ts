@@ -842,4 +842,125 @@ describe("local proxy server", () => {
     const store = createStore(tmpDir);
     expect(await store.readSession()).toBe("local-ext-token");
   });
+
+  it("supports GET/PUT/DELETE /api/maya with extension Bearer auth and validation", async () => {
+    const empty = await fetch(`${baseUrl}/api/maya`);
+    expect(empty.status).toBe(200);
+    expect(await empty.json()).toMatchObject({ ok: true, data: { slots: [], syncedAt: null } });
+
+    const invalid = await fetch(`${baseUrl}/api/maya`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slots: [{ courseCode: "BAD", occ: "4", day: "Mon", startTime: "08:00", endTime: "10:00" }]
+      })
+    });
+    expect(invalid.status).toBe(400);
+
+    process.env.VERCEL = "1";
+    process.env.APP_ACCESS_SECRET = "super-long-test-access-secret-12345";
+
+    const unauth = await fetch(`${baseUrl}/api/maya`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "chrome-extension://testext123",
+        Authorization: "Bearer wrong-secret"
+      },
+      body: JSON.stringify({ slots: [] })
+    });
+    expect(unauth.status).toBe(401);
+
+    const saved = await fetch(`${baseUrl}/api/maya`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "chrome-extension://testext123",
+        Authorization: `Bearer ${process.env.APP_ACCESS_SECRET}`
+      },
+      body: JSON.stringify({
+        slots: [
+          {
+            courseCode: "wix1002",
+            occ: "04",
+            day: "Tue",
+            startTime: "08:00",
+            endTime: "11:00"
+          }
+        ]
+      })
+    });
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({
+      ok: true,
+      data: {
+        slots: [{ courseCode: "WIX1002", occ: "4", day: "Tue", startTime: "08:00", endTime: "11:00" }]
+      }
+    });
+
+    delete process.env.VERCEL;
+    delete process.env.APP_ACCESS_SECRET;
+
+    const cleared = await fetch(`${baseUrl}/api/maya`, { method: "DELETE" });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toMatchObject({ ok: true, data: { slots: [], syncedAt: null } });
+  });
+
+  it("filters synced SPeCTRUM courses by MAYA timetable and returns filteredOut", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+    await store.writeMaya({
+      slots: [
+        { id: "s1", courseCode: "WIX1002", occ: "4", day: "Tue", startTime: "08:00", endTime: "11:00" }
+      ],
+      syncedAt: new Date().toISOString()
+    });
+
+    const dashHtml = await readFixture("dashboard.html");
+    const courseHtml = `
+      <html>
+        <script>var M={};M.cfg={"sesskey":"abc"};</script>
+        <div class="usermenu"></div>
+        <a href="https://spectrum.um.edu.my/mod/attendance/view.php?id=111"><span class="instancename">Attendance OCC4</span></a>
+        <a href="https://spectrum.um.edu.my/mod/attendance/view.php?id=222"><span class="instancename">Attendance OCC 7</span></a>
+        <a href="https://spectrum.um.edu.my/mod/attendance/view.php?id=333"><span class="instancename">Lecture Attendance</span></a>
+      </html>
+    `;
+    const emptyAuthHtml =
+      '<html><script>var M={};M.cfg={"sesskey":"abc"};</script><div class="usermenu"></div></html>';
+    const ajaxCourses = JSON.stringify([
+      {
+        error: false,
+        data: {
+          courses: [
+            {
+              id: 501,
+              fullname: "WIX1002 FUNDAMENTALS OF PROGRAMMING",
+              viewurl: "https://spectrum.um.edu.my/course/view.php?id=501"
+            }
+          ]
+        }
+      }
+    ]);
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/my/")) return new Response(dashHtml, { status: 200 });
+      if (url.includes("/lib/ajax/service.php")) return new Response(ajaxCourses, { status: 200 });
+      if (url.includes("/course/view.php?id=501")) return new Response(courseHtml, { status: 200 });
+      return new Response(emptyAuthHtml, { status: 200 });
+    });
+
+    const syncRes = await fetch(`${baseUrl}/api/courses/sync`, { method: "POST" });
+    expect(syncRes.status).toBe(200);
+    const payload = (await syncRes.json()) as {
+      ok: true;
+      data: { courses: Array<{ attendanceUrl: string }>; filteredOut: Array<{ attendanceUrl: string }> };
+    };
+    const keptUrls = payload.data.courses.map((c) => c.attendanceUrl);
+    const filteredUrls = payload.data.filteredOut.map((c) => c.attendanceUrl);
+    expect(keptUrls).toContain("https://spectrum.um.edu.my/mod/attendance/view.php?id=111");
+    expect(keptUrls).toContain("https://spectrum.um.edu.my/mod/attendance/view.php?id=333");
+    expect(filteredUrls).toContain("https://spectrum.um.edu.my/mod/attendance/view.php?id=222");
+  });
 });
