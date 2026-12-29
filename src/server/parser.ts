@@ -810,7 +810,7 @@ export function parseAttendanceSchedule(
   return [];
 }
 
-const ANNOUNCEMENT_KEYWORD_RE = /announc|pengum/i;
+const ANNOUNCEMENT_KEYWORD_RE = /announc|pengum|news/i;
 
 export function isAnnouncementForumTitle(title: string): boolean {
   return ANNOUNCEMENT_KEYWORD_RE.test(title);
@@ -854,15 +854,27 @@ export function parseCourseMaterials(
   resources: Array<{ title: string; url: string }>;
   folderUrls: string[];
   forumUrls: string[];
+  sectionUrls: string[];
 } {
   const $ = cheerio.load(html);
   const resourceSeen = new Set<string>();
   const folderSeen = new Set<string>();
   const forumSeen = new Set<string>();
+  const sectionSeen = new Set<string>();
 
   const resources: Array<{ title: string; url: string }> = [];
   const folderUrls: string[] = [];
   const forumUrls: string[] = [];
+  const sectionUrls: string[] = [];
+
+  let normalizedBase = baseUrl;
+  try {
+    const b = new URL(baseUrl);
+    b.hash = "";
+    normalizedBase = b.href;
+  } catch {
+    // keep raw
+  }
 
   const resourceSelector =
     'a[href*="/mod/resource/"], a[href*="/mod/folder/"], a[href*="/mod/assign/"], a[href*="/pluginfile.php/"]';
@@ -912,7 +924,27 @@ export function parseCourseMaterials(
     }
   });
 
-  return { resources, folderUrls, forumUrls };
+  $('a[href*="/course/section.php"], a[href*="/course/view.php"][href*="section="]').each((_, el) => {
+    const rawHref = $(el).attr("href");
+    if (!rawHref) return;
+    try {
+      const resolved = new URL(rawHref, baseUrl);
+      resolved.hash = "";
+      if (
+        resolved.origin !== SPECTRUM_ORIGIN ||
+        resolved.href === normalizedBase ||
+        sectionSeen.has(resolved.href)
+      ) {
+        return;
+      }
+      sectionSeen.add(resolved.href);
+      sectionUrls.push(resolved.href);
+    } catch {
+      // ignore invalid URL
+    }
+  });
+
+  return { resources, folderUrls, forumUrls, sectionUrls };
 }
 
 export function parseFolderFiles(html: string, baseUrl: string): Array<{ title: string; url: string }> {

@@ -156,7 +156,7 @@ export interface CourseUpdatesState {
 }
 
 const MAX_SEEN_UPDATE_IDS = 2000;
-const MAX_RECENT_UPDATES = 100;
+const MAX_RECENT_UPDATES = 500;
 
 const DEFAULT_UPDATES_STATE: CourseUpdatesState = {
   baselineComplete: false,

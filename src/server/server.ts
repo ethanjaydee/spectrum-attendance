@@ -893,33 +893,51 @@ function createNotificationRunner(options: ServerOptions = {}) {
 
     const scanCourse = async (activeToken: string, course: { courseUrl: string; courseName: string }) => {
       const courseHtml = await spectrum.fetchCoursePage(activeToken, course.courseUrl);
-      const { resources, folderUrls, forumUrls } = parseCourseMaterials(courseHtml, course.courseUrl);
+      const root = parseCourseMaterials(courseHtml, course.courseUrl);
+      const folderSet = new Set(root.folderUrls);
+      const forumSet = new Set(root.forumUrls);
       const items: CourseUpdateItem[] = [];
 
-      for (const r of resources) {
-        items.push({
-          id: r.url,
-          type: "file",
-          title: r.title,
-          courseName: course.courseName,
-          url: r.url,
-          detectedAt: checkedAt
-        });
-      }
+      const collectPage = (html: string, pageUrl: string, parsed: ReturnType<typeof parseCourseMaterials>) => {
+        for (const r of parsed.resources) {
+          items.push({
+            id: r.url,
+            type: "file",
+            title: r.title,
+            courseName: course.courseName,
+            url: r.url,
+            detectedAt: checkedAt
+          });
+        }
+        for (const ann of parseEmbeddedAnnouncements(html, pageUrl)) {
+          items.push({
+            id: ann.id,
+            type: "announcement",
+            title: ann.title,
+            courseName: `${course.courseName} / ${ann.sectionTitle}`,
+            url: ann.url,
+            description: ann.body || undefined,
+            detectedAt: checkedAt
+          });
+        }
+      };
 
-      for (const ann of parseEmbeddedAnnouncements(courseHtml, course.courseUrl)) {
-        items.push({
-          id: ann.id,
-          type: "announcement",
-          title: ann.title,
-          courseName: `${course.courseName} / ${ann.sectionTitle}`,
-          url: ann.url,
-          description: ann.body || undefined,
-          detectedAt: checkedAt
-        });
-      }
+      collectPage(courseHtml, course.courseUrl, root);
 
-      for (const folderUrl of folderUrls.slice(0, 5)) {
+      await mapWithConcurrency(root.sectionUrls.slice(0, 15), 5, async (sectionUrl) => {
+        try {
+          const sectionHtml = await spectrum.fetchCoursePage(activeToken, sectionUrl);
+          const parsedSection = parseCourseMaterials(sectionHtml, sectionUrl);
+          for (const f of parsedSection.folderUrls) folderSet.add(f);
+          for (const fr of parsedSection.forumUrls) forumSet.add(fr);
+          collectPage(sectionHtml, sectionUrl, parsedSection);
+        } catch (err) {
+          if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
+          warnings.push(`${course.courseName}: skipped section (${err instanceof Error ? err.message : "error"})`);
+        }
+      });
+
+      await mapWithConcurrency([...folderSet].slice(0, 15), 5, async (folderUrl) => {
         try {
           const folderHtml = await spectrum.fetchFolderPage(activeToken, folderUrl);
           for (const file of parseFolderFiles(folderHtml, folderUrl)) {
@@ -936,13 +954,13 @@ function createNotificationRunner(options: ServerOptions = {}) {
           if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
           warnings.push(`${course.courseName}: skipped folder (${err instanceof Error ? err.message : "error"})`);
         }
-      }
+      });
 
-      for (const forumUrl of forumUrls) {
+      await mapWithConcurrency([...forumSet], 5, async (forumUrl) => {
         try {
           const forumHtml = await spectrum.fetchForumPage(activeToken, forumUrl);
           const parsedForum = parseForumDiscussions(forumHtml, forumUrl);
-          if (!parsedForum.isAnnouncement) continue;
+          if (!parsedForum.isAnnouncement) return;
           for (const topic of parsedForum.topics) {
             items.push({
               id: topic.url,
@@ -957,7 +975,7 @@ function createNotificationRunner(options: ServerOptions = {}) {
           if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
           warnings.push(`${course.courseName}: skipped forum (${err instanceof Error ? err.message : "error"})`);
         }
-      }
+      });
 
       return items;
     };
@@ -998,17 +1016,7 @@ function createNotificationRunner(options: ServerOptions = {}) {
       const nextSeen = opts?.reset
         ? [...new Set(foundItems.map((i) => i.id))]
         : [...new Set([...state.seenIds, ...foundItems.map((i) => i.id)])];
-      const perCourseTypeCount = new Map<string, number>();
-      const recentUpdates: CourseUpdateItem[] = [];
-      for (const item of foundItems) {
-        const courseKey = (item.courseName.split(" / ")[0] ?? item.courseName).trim();
-        const key = `${courseKey}|${item.type}`;
-        const used = perCourseTypeCount.get(key) ?? 0;
-        if (used >= 5) continue;
-        perCourseTypeCount.set(key, used + 1);
-        recentUpdates.push(item);
-        if (recentUpdates.length >= 100) break;
-      }
+      const recentUpdates = foundItems.slice(0, 500);
       await store.writeUpdatesState({
         baselineComplete: true,
         seenIds: nextSeen,
@@ -1043,7 +1051,7 @@ function createNotificationRunner(options: ServerOptions = {}) {
       }
     }
 
-    const updatedRecent = [...newItems, ...state.recentUpdates].slice(0, 100);
+    const updatedRecent = [...newItems, ...state.recentUpdates].slice(0, 500);
     await store.writeUpdatesState({
       baselineComplete: true,
       seenIds: [...state.seenIds, ...newItems.map((i) => i.id)],

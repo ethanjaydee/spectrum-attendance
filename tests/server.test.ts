@@ -1469,4 +1469,58 @@ describe("local proxy server", () => {
     const payload = (await res.json()) as { ok: true; data: { tasks: Array<{ id: string }> } };
     expect(payload.data.tasks.map((t) => t.id)).toEqual(["1", "3"]);
   });
+
+  it("crawls linked section pages and captures all 9 tutorial files on updates reset", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+    await store.writeCourses([
+      {
+        id: "mod-111",
+        courseName: "WIX1003 COMPUTER SYSTEMS — Attendance",
+        courseUrl: "https://spectrum.um.edu.my/course/view.php?id=152",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=111",
+        source: "synced"
+      }
+    ]);
+
+    const mainCourseHtml = `
+      <html>
+        <script>var M={};M.cfg={"sesskey":"abc"};</script>
+        <div class="usermenu"></div>
+        <a href="https://spectrum.um.edu.my/course/section.php?id=900">Tutorials</a>
+      </html>
+    `;
+    const tutorialLinks = Array.from({ length: 9 }, (_, i) =>
+      `<a href="https://spectrum.um.edu.my/mod/resource/view.php?id=${i + 1}"><span class="instancename">Tutorial ${i + 1}</span></a>`
+    ).join("\n");
+    const sectionHtml = `
+      <html>
+        <script>var M={};M.cfg={"sesskey":"abc"};</script>
+        <div class="usermenu"></div>
+        ${tutorialLinks}
+      </html>
+    `;
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/course/section.php?id=900")) return new Response(sectionHtml, { status: 200 });
+      if (url.includes("/course/view.php?id=152")) return new Response(mainCourseHtml, { status: 200 });
+      return new Response("", { status: 404 });
+    });
+
+    const res = await fetch(`${baseUrl}/api/updates/check`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reset: true })
+    });
+    expect(res.status).toBe(200);
+    const payload = (await res.json()) as {
+      ok: true;
+      data: { recentUpdates: Array<{ title: string }> };
+    };
+    expect(payload.data.recentUpdates).toHaveLength(9);
+    expect(payload.data.recentUpdates.map((u) => u.title)).toEqual(
+      Array.from({ length: 9 }, (_, i) => `Tutorial ${i + 1}`)
+    );
+  });
 });

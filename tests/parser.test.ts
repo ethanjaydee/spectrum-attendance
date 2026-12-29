@@ -390,6 +390,8 @@ describe("parser", () => {
           <a href="https://spectrum.um.edu.my/mod/forum/view.php?id=303"><span class="instancename">Announcements</span></a>
           <a href="https://spectrum.um.edu.my/mod/forum/view.php?id=304"><span class="instancename">General Chat</span></a>
           <a href="https://spectrum.um.edu.my/mod/resource/view.php?id=105&action=edit">Ignore Action</a>
+          <a href="https://spectrum.um.edu.my/course/section.php?id=77#top">Section 2</a>
+          <a href="https://spectrum.um.edu.my/course/view.php?id=151&amp;section=3">Section 3</a>
         </li>
       </ul>
     `;
@@ -397,6 +399,10 @@ describe("parser", () => {
     expect(materials.resources.map((r) => r.title)).toEqual(["Week 1 Slides", "Lab Files"]);
     expect(materials.folderUrls).toEqual(["https://spectrum.um.edu.my/mod/folder/view.php?id=202"]);
     expect(materials.forumUrls).toEqual(["https://spectrum.um.edu.my/mod/forum/view.php?id=303"]);
+    expect(materials.sectionUrls).toEqual([
+      "https://spectrum.um.edu.my/course/section.php?id=77",
+      "https://spectrum.um.edu.my/course/view.php?id=151&section=3"
+    ]);
 
     const embedded = parseEmbeddedAnnouncements(courseHtml, "https://spectrum.um.edu.my/course/view.php?id=151");
     expect(embedded).toHaveLength(1);
