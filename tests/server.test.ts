@@ -515,4 +515,261 @@ describe("local proxy server", () => {
       }
     });
   });
+
+  it("manages GET/PUT /api/auto-attend with validation and persistence", async () => {
+    const initial = await fetch(`${baseUrl}/api/auto-attend`);
+    expect(initial.status).toBe(200);
+    expect(await initial.json()).toMatchObject({
+      ok: true,
+      data: { enabled: false, updatedAt: null, lastRunAt: null, recentRuns: [] }
+    });
+
+    const bad = await fetch(`${baseUrl}/api/auto-attend`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: "yes" })
+    });
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toMatchObject({ ok: false, error: { code: "VALIDATION_ERROR" } });
+
+    const saved = await fetch(`${baseUrl}/api/auto-attend`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: true })
+    });
+    expect(saved.status).toBe(200);
+    const body = (await saved.json()) as { ok: true; data: { enabled: boolean; updatedAt: string } };
+    expect(body.data.enabled).toBe(true);
+    expect(typeof body.data.updatedAt).toBe("string");
+
+    const reload = await fetch(`${baseUrl}/api/auto-attend`);
+    expect(await reload.json()).toMatchObject({ ok: true, data: { enabled: true } });
+  });
+
+  it("auto-submits passwordless sessions during scheduled check and sends Discord confirmation", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+    await store.writeWebhookUrl("https://discord.com/api/webhooks/1234567890/TOKEN_AUTO_1234");
+    await store.writeAutoAttend({ enabled: true, updatedAt: new Date().toISOString(), lastRunAt: null, recentRuns: [] });
+    await store.writeCourses([
+      {
+        id: "mod-123456",
+        courseName: "WIA2005 Algorithm Design",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=123456",
+        source: "manual"
+      }
+    ]);
+
+    const openHtml = await readFixture("attendance-open.html");
+    const passwordlessFormHtml = (await readFixture("submit-form-password.html")).replace(
+      /<input[^>]*name="studentpassword"[^>]*>/i,
+      ""
+    );
+    const okHtml = await readFixture("submit-success.html");
+
+    fetchMock
+      .mockResolvedValueOnce(new Response(openHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(passwordlessFormHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(passwordlessFormHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(okHtml, { status: 200 }));
+    webhookFetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+
+    const summary = await runScheduledNotificationCheck({
+      dataDir: tmpDir,
+      spectrumClient: createSpectrumClient(fetchMock),
+      webhookFetch: webhookFetchMock
+    });
+
+    expect(summary).toMatchObject({
+      checkedCourses: 1,
+      openSessionsFound: 1,
+      autoSubmitted: 1,
+      autoFailed: 0,
+      skippedPassword: 0,
+      alertsSent: 0,
+      expiredAlertSent: false
+    });
+    expect(fetchMock.mock.calls.some((call) => call[1]?.method === "POST")).toBe(true);
+    expect(webhookFetchMock).toHaveBeenCalledTimes(1);
+    const webhookBody = JSON.parse(String(webhookFetchMock.mock.calls[0]?.[1]?.body)) as {
+      embeds: Array<{ title: string; color: number }>;
+    };
+    expect(webhookBody.embeds[0]?.title).toContain("Auto-recorded 1");
+    expect(webhookBody.embeds[0]?.color).toBe(0x15803d);
+
+    const updated = await store.readAutoAttend();
+    expect(updated.lastRunAt).not.toBeNull();
+    expect(updated.recentRuns[0]).toMatchObject({
+      courseName: "WIA2005 Algorithm Design",
+      status: "submitted"
+    });
+  });
+
+  it("skips password-protected sessions without posting and alerts on Discord", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+    await store.writeWebhookUrl("https://discord.com/api/webhooks/1234567890/TOKEN_PWD_1234");
+    await store.writeAutoAttend({ enabled: true, updatedAt: new Date().toISOString(), lastRunAt: null, recentRuns: [] });
+    await store.writeCourses([
+      {
+        id: "mod-123456",
+        courseName: "WIA2005 Algorithm Design",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=123456",
+        source: "manual"
+      }
+    ]);
+
+    const openHtml = await readFixture("attendance-open.html");
+    const formHtml = await readFixture("submit-form-password.html");
+    fetchMock
+      .mockResolvedValueOnce(new Response(openHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(formHtml, { status: 200 }));
+    webhookFetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+
+    const summary = await runScheduledNotificationCheck({
+      dataDir: tmpDir,
+      spectrumClient: createSpectrumClient(fetchMock),
+      webhookFetch: webhookFetchMock
+    });
+
+    expect(summary).toMatchObject({
+      checkedCourses: 1,
+      openSessionsFound: 1,
+      autoSubmitted: 0,
+      autoFailed: 0,
+      skippedPassword: 1,
+      alertsSent: 1,
+      expiredAlertSent: false
+    });
+    expect(fetchMock.mock.calls.some((call) => call[1]?.method === "POST")).toBe(false);
+    expect(webhookFetchMock).toHaveBeenCalledTimes(1);
+
+    const updated = await store.readAutoAttend();
+    expect(updated.recentRuns[0]).toMatchObject({ status: "skipped_password" });
+  });
+
+  it("runs scheduled auto-attend even when no Discord webhook is configured", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+    await store.writeAutoAttend({ enabled: true, updatedAt: new Date().toISOString(), lastRunAt: null, recentRuns: [] });
+    await store.writeCourses([
+      {
+        id: "mod-123456",
+        courseName: "WIA2005 Algorithm Design",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=123456",
+        source: "manual"
+      }
+    ]);
+
+    const openHtml = await readFixture("attendance-open.html");
+    const passwordlessFormHtml = (await readFixture("submit-form-password.html")).replace(
+      /<input[^>]*name="studentpassword"[^>]*>/i,
+      ""
+    );
+    const okHtml = await readFixture("submit-success.html");
+    fetchMock
+      .mockResolvedValueOnce(new Response(openHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(passwordlessFormHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(passwordlessFormHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(okHtml, { status: 200 }));
+
+    const summary = await runScheduledNotificationCheck({
+      dataDir: tmpDir,
+      spectrumClient: createSpectrumClient(fetchMock),
+      webhookFetch: webhookFetchMock
+    });
+
+    expect(summary).toMatchObject({
+      checkedCourses: 1,
+      openSessionsFound: 1,
+      autoSubmitted: 1,
+      alertsSent: 0
+    });
+    expect(webhookFetchMock).not.toHaveBeenCalled();
+  });
+
+  it("records failed auto-attend submission and alerts on Discord", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+    await store.writeWebhookUrl("https://discord.com/api/webhooks/1234567890/TOKEN_FAIL_1234");
+    await store.writeAutoAttend({ enabled: true, updatedAt: new Date().toISOString(), lastRunAt: null, recentRuns: [] });
+    await store.writeCourses([
+      {
+        id: "mod-123456",
+        courseName: "WIA2005 Algorithm Design",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=123456",
+        source: "manual"
+      }
+    ]);
+
+    const openHtml = await readFixture("attendance-open.html");
+    const passwordlessFormHtml = (await readFixture("submit-form-password.html")).replace(
+      /<input[^>]*name="studentpassword"[^>]*>/i,
+      ""
+    );
+    const errHtml = await readFixture("submit-error-password.html");
+    fetchMock
+      .mockResolvedValueOnce(new Response(openHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(passwordlessFormHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(passwordlessFormHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(errHtml, { status: 200 }));
+    webhookFetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+
+    const summary = await runScheduledNotificationCheck({
+      dataDir: tmpDir,
+      spectrumClient: createSpectrumClient(fetchMock),
+      webhookFetch: webhookFetchMock
+    });
+
+    expect(summary).toMatchObject({
+      checkedCourses: 1,
+      openSessionsFound: 1,
+      autoSubmitted: 0,
+      autoFailed: 1,
+      skippedPassword: 0,
+      alertsSent: 1
+    });
+    expect(webhookFetchMock).toHaveBeenCalledTimes(1);
+
+    const updated = await store.readAutoAttend();
+    expect(updated.recentRuns[0]).toMatchObject({ status: "failed" });
+  });
+
+  it("handles POST /api/auto-attend/run with missing session and immediate execution when toggle is off", async () => {
+    const missing = await fetch(`${baseUrl}/api/auto-attend/run`, { method: "POST" });
+    expect(missing.status).toBe(401);
+    expect(await missing.json()).toMatchObject({ ok: false, error: { code: "SESSION_MISSING" } });
+
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+    await store.writeCourses([
+      {
+        id: "mod-123456",
+        courseName: "WIA2005 Algorithm Design",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=123456",
+        source: "manual"
+      }
+    ]);
+
+    const openHtml = await readFixture("attendance-open.html");
+    const passwordlessFormHtml = (await readFixture("submit-form-password.html")).replace(
+      /<input[^>]*name="studentpassword"[^>]*>/i,
+      ""
+    );
+    const okHtml = await readFixture("submit-success.html");
+    fetchMock
+      .mockResolvedValueOnce(new Response(openHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(passwordlessFormHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(passwordlessFormHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(okHtml, { status: 200 }));
+
+    const runRes = await fetch(`${baseUrl}/api/auto-attend/run`, { method: "POST" });
+    expect(runRes.status).toBe(200);
+    expect(await runRes.json()).toMatchObject({
+      ok: true,
+      data: { checkedCourses: 1, openSessionsFound: 1, autoSubmitted: 1, alertsSent: 0 }
+    });
+    expect((await store.readAutoAttend()).enabled).toBe(false);
+    expect((await store.readAutoAttend()).recentRuns[0]).toMatchObject({ status: "submitted" });
+  });
 });

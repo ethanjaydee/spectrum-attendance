@@ -6,7 +6,10 @@ import { fileURLToPath } from "node:url";
 import type {
   ApiResponse,
   AttendanceCheckResponse,
+  AttendanceStatusOption,
   AuthStatus,
+  AutoAttendConfig,
+  AutoAttendRecord,
   CourseAttendanceResult,
   CourseEntry,
   NotifyCheckResponse,
@@ -19,6 +22,7 @@ import type {
   WebhookStatus
 } from "../shared/types.js";
 import {
+  formatAutoSubmittedEmbed,
   formatOpenSessionsEmbed,
   maskWebhookUrl,
   sendDiscordWebhook,
@@ -219,6 +223,59 @@ function requireToken(token: string | null): string {
   return token;
 }
 
+function pickPresentStatusId(options: AttendanceStatusOption[]): string {
+  const present = options.find((opt) => /\bpresent\b/i.test(opt.label));
+  return present?.id ?? options[0]?.id ?? "";
+}
+
+async function submitAttendanceSession(
+  spectrum: SpectrumClient,
+  token: string,
+  req: { submitUrl: string; statusId: string; password?: string }
+): Promise<SubmitAttendanceResponse> {
+  const submitUrl = req.submitUrl.trim();
+  const statusId = req.statusId.trim();
+  const password = req.password ?? "";
+
+  if (!submitUrl || !statusId) {
+    throw new AppError("VALIDATION_ERROR", "submitUrl and statusId are required", 400);
+  }
+  const validatedSubmitUrl = validateSpectrumUrl(submitUrl, ["/mod/attendance/attendance.php"]).href;
+
+  const formHtml = await spectrum.fetchSubmissionForm(token, validatedSubmitUrl);
+  const form = parseSubmissionForm(formHtml, validatedSubmitUrl);
+
+  if (!form.statusOptions.some((opt) => opt.id === statusId)) {
+    throw new AppError("VALIDATION_ERROR", "Selected status is not available for this session", 400);
+  }
+  if (form.requiresPassword && !password.trim()) {
+    throw new AppError("VALIDATION_ERROR", "Session password is required by the lecturer", 400);
+  }
+
+  const fields: Record<string, string> = {
+    ...form.hiddenFields,
+    status: statusId
+  };
+  if (form.requiresPassword) {
+    fields.studentpassword = password;
+  }
+
+  const resultHtml = await spectrum.postSubmissionForm(token, form.actionUrl, fields);
+  const outcome = parseSubmissionResult(resultHtml);
+  if (!outcome.submitted) {
+    throw new AppError(
+      "SUBMIT_REJECTED",
+      outcome.errorMessage ?? "SPeCTRUM rejected the attendance submission",
+      422
+    );
+  }
+
+  return {
+    submitted: true,
+    recordedStatus: outcome.recordedStatus ?? "Recorded"
+  };
+}
+
 function validateCourseEntries(raw: unknown): CourseEntry[] {
   if (!Array.isArray(raw)) {
     throw new AppError("VALIDATION_ERROR", "courses must be an array", 400);
@@ -359,10 +416,13 @@ function createNotificationRunner(options: ServerOptions = {}) {
     );
   }
 
-  async function runNotificationCheck(): Promise<NotifyCheckResponse> {
+  async function runNotificationCheck(opts?: { forceAutoAttend?: boolean }): Promise<NotifyCheckResponse> {
     const checkedAt = new Date().toISOString();
     const webhookUrl = await store.readWebhookUrl();
-    if (!webhookUrl) {
+    const autoAttend = await store.readAutoAttend();
+    const shouldAutoAttend = Boolean(opts?.forceAutoAttend || autoAttend.enabled);
+
+    if (!webhookUrl && !shouldAutoAttend) {
       throw new AppError("VALIDATION_ERROR", "No Discord webhook URL is configured", 400);
     }
 
@@ -372,25 +432,28 @@ function createNotificationRunner(options: ServerOptions = {}) {
     const nowMs = Date.now();
     const warnings: string[] = [];
 
-    if (!token) {
-      let expiredAlertSent = false;
-      if (!state.expiryAlertedAt || nowMs - state.expiryAlertedAt > EXPIRY_ALERT_COOLDOWN_MS) {
-        await sendDiscordWebhook(
-          webhookUrl,
-          {
-            content:
-              "SPeCTRUM attendance check skipped: no MoodleSession cookie is saved. Open your dashboard to paste a fresh cookie."
-          },
-          webhookFetch
-        );
-        state.expiryAlertedAt = nowMs;
-        state.lastNotifiedAt = checkedAt;
-        await store.writeNotifyState(state);
-        expiredAlertSent = true;
+    const maybeSendExpiryAlert = async (message: string): Promise<boolean> => {
+      if (!webhookUrl) return false;
+      if (state.expiryAlertedAt && nowMs - state.expiryAlertedAt <= EXPIRY_ALERT_COOLDOWN_MS) {
+        return false;
       }
+      await sendDiscordWebhook(webhookUrl, { content: message }, webhookFetch);
+      state.expiryAlertedAt = nowMs;
+      state.lastNotifiedAt = checkedAt;
+      await store.writeNotifyState(state);
+      return true;
+    };
+
+    if (!token) {
+      const expiredAlertSent = await maybeSendExpiryAlert(
+        "SPeCTRUM attendance check skipped: no MoodleSession cookie is saved. Open your dashboard to paste a fresh cookie."
+      );
       return {
         checkedCourses: 0,
         openSessionsFound: 0,
+        autoSubmitted: 0,
+        autoFailed: 0,
+        skippedPassword: 0,
         alertsSent: 0,
         expiredAlertSent,
         warnings: ["No MoodleSession cookie configured"],
@@ -403,24 +466,15 @@ function createNotificationRunner(options: ServerOptions = {}) {
       results = await scanOpenAttendance(token, courses, checkedAt);
     } catch (err) {
       if (err instanceof AppError && err.code === "SESSION_EXPIRED") {
-        let expiredAlertSent = false;
-        if (!state.expiryAlertedAt || nowMs - state.expiryAlertedAt > EXPIRY_ALERT_COOLDOWN_MS) {
-          await sendDiscordWebhook(
-            webhookUrl,
-            {
-              content:
-                "Your SPeCTRUM MoodleSession cookie expired. Sign in to spectrum.um.edu.my and paste a fresh cookie in your dashboard."
-            },
-            webhookFetch
-          );
-          state.expiryAlertedAt = nowMs;
-          state.lastNotifiedAt = checkedAt;
-          await store.writeNotifyState(state);
-          expiredAlertSent = true;
-        }
+        const expiredAlertSent = await maybeSendExpiryAlert(
+          "Your SPeCTRUM MoodleSession cookie expired. Sign in to spectrum.um.edu.my and paste a fresh cookie in your dashboard."
+        );
         return {
           checkedCourses: courses.length,
           openSessionsFound: 0,
+          autoSubmitted: 0,
+          autoFailed: 0,
+          skippedPassword: 0,
           alertsSent: 0,
           expiredAlertSent,
           warnings: [err.message],
@@ -432,43 +486,176 @@ function createNotificationRunner(options: ServerOptions = {}) {
 
     state.expiryAlertedAt = null;
     const newAlerts: Array<{ courseName: string; attendanceUrl: string; session: OpenSession }> = [];
+    const autoSubmittedItems: Array<{
+      courseName: string;
+      attendanceUrl: string;
+      session: OpenSession;
+      recordedStatus: string;
+    }> = [];
+    const runRecords: AutoAttendRecord[] = [];
     let openSessionsFound = 0;
+    let autoSubmitted = 0;
+    let autoFailed = 0;
+    let skippedPassword = 0;
+
+    const persistAutoAttend = async () => {
+      if (!shouldAutoAttend) return;
+      autoAttend.lastRunAt = checkedAt;
+      autoAttend.recentRuns = [...runRecords, ...autoAttend.recentRuns].slice(0, 20);
+      await store.writeAutoAttend(autoAttend);
+    };
+
+    const queueAlertIfNew = (item: CourseAttendanceResult, session: OpenSession, key: string) => {
+      const lastSent = state.notifiedKeys[key];
+      if (!lastSent || nowMs - lastSent > NOTIFY_DEDUP_MS) {
+        newAlerts.push({
+          courseName: item.course.courseName,
+          attendanceUrl: item.course.attendanceUrl,
+          session
+        });
+      }
+    };
 
     for (const item of results) {
       if (item.warning) warnings.push(`${item.course.courseName}: ${item.warning}`);
       for (const session of item.openSessions) {
         openSessionsFound++;
         const key = `${item.course.attendanceUrl}#${session.sessionId}`;
-        const lastSent = state.notifiedKeys[key];
-        if (!lastSent || nowMs - lastSent > NOTIFY_DEDUP_MS) {
-          newAlerts.push({
+
+        if (!shouldAutoAttend) {
+          queueAlertIfNew(item, session, key);
+          continue;
+        }
+
+        if (session.requiresPassword) {
+          skippedPassword++;
+          runRecords.push({
             courseName: item.course.courseName,
             attendanceUrl: item.course.attendanceUrl,
-            session
+            sessionId: session.sessionId,
+            dateLabel: session.dateLabel,
+            description: session.description,
+            status: "skipped_password",
+            at: checkedAt
           });
+          queueAlertIfNew(item, session, key);
+          continue;
+        }
+
+        const statusId = pickPresentStatusId(session.statusOptions);
+        if (!statusId) {
+          autoFailed++;
+          const errorMsg = "No attendance status option available to submit";
+          warnings.push(`${item.course.courseName}: ${errorMsg}`);
+          runRecords.push({
+            courseName: item.course.courseName,
+            attendanceUrl: item.course.attendanceUrl,
+            sessionId: session.sessionId,
+            dateLabel: session.dateLabel,
+            description: session.description,
+            status: "failed",
+            error: errorMsg,
+            at: checkedAt
+          });
+          queueAlertIfNew(item, session, key);
+          continue;
+        }
+
+        try {
+          const outcome = await submitAttendanceSession(spectrum, token, {
+            submitUrl: session.submitUrl,
+            statusId
+          });
+          autoSubmitted++;
+          state.notifiedKeys[key] = nowMs;
+          autoSubmittedItems.push({
+            courseName: item.course.courseName,
+            attendanceUrl: item.course.attendanceUrl,
+            session,
+            recordedStatus: outcome.recordedStatus
+          });
+          runRecords.push({
+            courseName: item.course.courseName,
+            attendanceUrl: item.course.attendanceUrl,
+            sessionId: session.sessionId,
+            dateLabel: session.dateLabel,
+            description: session.description,
+            status: "submitted",
+            recordedStatus: outcome.recordedStatus,
+            at: checkedAt
+          });
+        } catch (err) {
+          if (err instanceof AppError && err.code === "SESSION_EXPIRED") {
+            const expiredAlertSent = await maybeSendExpiryAlert(
+              "Your SPeCTRUM MoodleSession cookie expired. Sign in to spectrum.um.edu.my and paste a fresh cookie in your dashboard."
+            );
+            await store.writeNotifyState(state);
+            await persistAutoAttend();
+            return {
+              checkedCourses: courses.length,
+              openSessionsFound,
+              autoSubmitted,
+              autoFailed,
+              skippedPassword,
+              alertsSent: 0,
+              expiredAlertSent,
+              warnings: [...warnings, err.message],
+              checkedAt
+            };
+          }
+          autoFailed++;
+          const errorMsg = err instanceof Error ? err.message : "Auto-attendance submission failed";
+          warnings.push(`${item.course.courseName}: ${errorMsg}`);
+          runRecords.push({
+            courseName: item.course.courseName,
+            attendanceUrl: item.course.attendanceUrl,
+            sessionId: session.sessionId,
+            dateLabel: session.dateLabel,
+            description: session.description,
+            status: "failed",
+            error: errorMsg,
+            at: checkedAt
+          });
+          queueAlertIfNew(item, session, key);
         }
       }
     }
 
-    if (newAlerts.length > 0) {
-      const appUrl = process.env.APP_ORIGIN;
-      await sendDiscordWebhook(
-        webhookUrl,
-        formatOpenSessionsEmbed(newAlerts, appUrl),
-        webhookFetch
-      );
-      for (const alert of newAlerts) {
-        state.notifiedKeys[`${alert.attendanceUrl}#${alert.session.sessionId}`] = nowMs;
+    const appUrl = process.env.APP_ORIGIN;
+    let alertsSent = 0;
+    if (webhookUrl) {
+      if (autoSubmittedItems.length > 0) {
+        await sendDiscordWebhook(
+          webhookUrl,
+          formatAutoSubmittedEmbed(autoSubmittedItems, appUrl),
+          webhookFetch
+        );
+        state.lastNotifiedAt = checkedAt;
       }
-      state.lastNotifiedAt = checkedAt;
+      if (newAlerts.length > 0) {
+        await sendDiscordWebhook(
+          webhookUrl,
+          formatOpenSessionsEmbed(newAlerts, appUrl),
+          webhookFetch
+        );
+        for (const alert of newAlerts) {
+          state.notifiedKeys[`${alert.attendanceUrl}#${alert.session.sessionId}`] = nowMs;
+        }
+        state.lastNotifiedAt = checkedAt;
+        alertsSent = newAlerts.length;
+      }
     }
 
     await store.writeNotifyState(state);
+    await persistAutoAttend();
 
     return {
       checkedCourses: courses.length,
       openSessionsFound,
-      alertsSent: newAlerts.length,
+      autoSubmitted,
+      autoFailed,
+      skippedPassword,
+      alertsSent,
       expiredAlertSent: false,
       warnings,
       checkedAt
@@ -692,6 +879,35 @@ export function createRequestHandler(options: ServerOptions = {}) {
         return;
       }
 
+      if (pathname === "/api/auto-attend" && method === "GET") {
+        const config = await store.readAutoAttend();
+        sendOk<AutoAttendConfig>(res, config);
+        return;
+      }
+
+      if (pathname === "/api/auto-attend" && method === "PUT") {
+        const body = (await readJsonBody(req)) as { enabled?: unknown };
+        if (typeof body.enabled !== "boolean") {
+          throw new AppError("VALIDATION_ERROR", "enabled must be a boolean", 400);
+        }
+        const current = await store.readAutoAttend();
+        const updated: AutoAttendConfig = {
+          ...current,
+          enabled: body.enabled,
+          updatedAt: new Date().toISOString()
+        };
+        await store.writeAutoAttend(updated);
+        sendOk<AutoAttendConfig>(res, updated);
+        return;
+      }
+
+      if (pathname === "/api/auto-attend/run" && method === "POST") {
+        requireToken(await store.readSession());
+        const summary = await runNotificationCheck({ forceAutoAttend: true });
+        sendOk<NotifyCheckResponse>(res, summary);
+        return;
+      }
+
       if (pathname === "/api/courses" && method === "GET") {
         const courses = await store.readCourses();
         sendOk<CourseEntry[]>(res, courses);
@@ -801,47 +1017,12 @@ export function createRequestHandler(options: ServerOptions = {}) {
       if (pathname === "/api/attendance/submit" && method === "POST") {
         const token = requireToken(await store.readSession());
         const body = (await readJsonBody(req)) as Partial<SubmitAttendanceRequest>;
-        const submitUrl = typeof body.submitUrl === "string" ? body.submitUrl.trim() : "";
-        const statusId = typeof body.statusId === "string" ? body.statusId.trim() : "";
-        const password = typeof body.password === "string" ? body.password : "";
-
-        if (!submitUrl || !statusId) {
-          throw new AppError("VALIDATION_ERROR", "submitUrl and statusId are required", 400);
-        }
-        const validatedSubmitUrl = validateSpectrumUrl(submitUrl, ["/mod/attendance/attendance.php"]).href;
-
-        const formHtml = await spectrum.fetchSubmissionForm(token, validatedSubmitUrl);
-        const form = parseSubmissionForm(formHtml, validatedSubmitUrl);
-
-        if (!form.statusOptions.some((opt) => opt.id === statusId)) {
-          throw new AppError("VALIDATION_ERROR", "Selected status is not available for this session", 400);
-        }
-        if (form.requiresPassword && !password.trim()) {
-          throw new AppError("VALIDATION_ERROR", "Session password is required by the lecturer", 400);
-        }
-
-        const fields: Record<string, string> = {
-          ...form.hiddenFields,
-          status: statusId
-        };
-        if (form.requiresPassword) {
-          fields.studentpassword = password;
-        }
-
-        const resultHtml = await spectrum.postSubmissionForm(token, form.actionUrl, fields);
-        const outcome = parseSubmissionResult(resultHtml);
-        if (!outcome.submitted) {
-          throw new AppError(
-            "SUBMIT_REJECTED",
-            outcome.errorMessage ?? "SPeCTRUM rejected the attendance submission",
-            422
-          );
-        }
-
-        sendOk<SubmitAttendanceResponse>(res, {
-          submitted: true,
-          recordedStatus: outcome.recordedStatus ?? "Recorded"
+        const outcome = await submitAttendanceSession(spectrum, token, {
+          submitUrl: typeof body.submitUrl === "string" ? body.submitUrl : "",
+          statusId: typeof body.statusId === "string" ? body.statusId : "",
+          password: typeof body.password === "string" ? body.password : ""
         });
+        sendOk<SubmitAttendanceResponse>(res, outcome);
         return;
       }
 

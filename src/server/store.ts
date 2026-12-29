@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { CourseEntry } from "../shared/types.js";
+import type { AutoAttendConfig, AutoAttendRecord, CourseEntry } from "../shared/types.js";
 
 interface SessionFile {
   version: 1;
@@ -121,6 +121,34 @@ const DEFAULT_NOTIFY_STATE: NotifyState = {
   lastNotifiedAt: null
 };
 
+const MAX_AUTO_ATTEND_RECORDS = 20;
+
+const DEFAULT_AUTO_ATTEND: AutoAttendConfig = {
+  enabled: false,
+  updatedAt: null,
+  lastRunAt: null,
+  recentRuns: []
+};
+
+function normalizeAutoAttend(raw: unknown): AutoAttendConfig {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_AUTO_ATTEND, recentRuns: [] };
+  }
+  const parsed = raw as Partial<AutoAttendConfig>;
+  const recentRuns = Array.isArray(parsed.recentRuns)
+    ? (parsed.recentRuns.filter((r) => r && typeof r === "object") as AutoAttendRecord[]).slice(
+        0,
+        MAX_AUTO_ATTEND_RECORDS
+      )
+    : [];
+  return {
+    enabled: Boolean(parsed.enabled),
+    updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+    lastRunAt: typeof parsed.lastRunAt === "string" ? parsed.lastRunAt : null,
+    recentRuns
+  };
+}
+
 export function createStore(overrideDir?: string) {
   const upstashUrl = !overrideDir ? (process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL) : undefined;
   const upstashToken = !overrideDir ? (process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN) : undefined;
@@ -131,6 +159,7 @@ export function createStore(overrideDir?: string) {
   const coursesPath = path.join(dataDir, "courses.json");
   const webhookPath = path.join(dataDir, "webhook.json");
   const notifyPath = path.join(dataDir, "notifications.json");
+  const autoAttendPath = path.join(dataDir, "auto-attend.json");
 
   return {
     dataDir,
@@ -274,6 +303,32 @@ export function createStore(overrideDir?: string) {
         return;
       }
       await writeJsonAtomic(notifyPath, clean);
+    },
+
+    async readAutoAttend(): Promise<AutoAttendConfig> {
+      if (useRedis && upstashUrl && upstashToken) {
+        const value = await redisCommand(upstashUrl, upstashToken, ["GET", "spectrum:auto_attend"]);
+        if (typeof value !== "string" || !value) return { ...DEFAULT_AUTO_ATTEND, recentRuns: [] };
+        return normalizeAutoAttend(JSON.parse(value));
+      }
+      try {
+        const raw = await fs.readFile(autoAttendPath, "utf8");
+        return normalizeAutoAttend(JSON.parse(raw));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          return { ...DEFAULT_AUTO_ATTEND, recentRuns: [] };
+        }
+        throw new Error("Failed to read auto-attendance config file");
+      }
+    },
+
+    async writeAutoAttend(config: AutoAttendConfig): Promise<void> {
+      const clean = normalizeAutoAttend(config);
+      if (useRedis && upstashUrl && upstashToken) {
+        await redisCommand(upstashUrl, upstashToken, ["SET", "spectrum:auto_attend", JSON.stringify(clean)]);
+        return;
+      }
+      await writeJsonAtomic(autoAttendPath, clean);
     }
   };
 }

@@ -15,7 +15,7 @@ export const POST = handleSchedule(async (metadata) => {
   try {
     const summary = await runScheduledNotificationCheck();
     console.log(
-      `[schedule:${metadata.name}] run ${metadata.executionId}: courses=${summary.checkedCourses} open=${summary.openSessionsFound} alerts=${summary.alertsSent} expiredAlert=${summary.expiredAlertSent}`
+      `[schedule:${metadata.name}] run ${metadata.executionId}: courses=${summary.checkedCourses} open=${summary.openSessionsFound} autoSubmitted=${summary.autoSubmitted} autoFailed=${summary.autoFailed} skippedPassword=${summary.skippedPassword} alerts=${summary.alertsSent} expiredAlert=${summary.expiredAlertSent}`
     );
   } catch (err) {
     if (err instanceof AppError && err.code === "VALIDATION_ERROR") {

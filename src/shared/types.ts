@@ -79,9 +79,31 @@ export interface WebhookStatus {
   lastNotifiedAt: string | null;
 }
 
+export interface AutoAttendRecord {
+  courseName: string;
+  attendanceUrl: string;
+  sessionId: string;
+  dateLabel: string;
+  description: string;
+  status: "submitted" | "failed" | "skipped_password";
+  recordedStatus?: string;
+  error?: string;
+  at: string;
+}
+
+export interface AutoAttendConfig {
+  enabled: boolean;
+  updatedAt: string | null;
+  lastRunAt: string | null;
+  recentRuns: AutoAttendRecord[];
+}
+
 export interface NotifyCheckResponse {
   checkedCourses: number;
   openSessionsFound: number;
+  autoSubmitted: number;
+  autoFailed: number;
+  skippedPassword: number;
   alertsSent: number;
   expiredAlertSent: boolean;
   warnings: string[];

@@ -50,7 +50,7 @@ export function WebhookPanel({
       </div>
 
       <p className={styles.helperText}>
-        Sends an alert to your Discord channel when a session opens or your cookie expires. Never submits attendance automatically.
+        Sends alerts for open or password-protected sessions, auto-recorded confirmations, and cookie expiry.
       </p>
 
       {status.maskedUrl && (
@@ -145,6 +145,7 @@ export function WebhookPanel({
       {lastSummary && (
         <p className={styles.metaText}>
           Checked {lastSummary.checkedCourses} courses · {lastSummary.openSessionsFound} open · {lastSummary.alertsSent} new alerts sent
+          {lastSummary.autoSubmitted > 0 ? ` · ${lastSummary.autoSubmitted} auto-recorded` : ""}
           {lastSummary.expiredAlertSent ? " · expiry alert sent" : ""}
         </p>
       )}

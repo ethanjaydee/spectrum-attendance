@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import type {
   AuthStatus,
+  AutoAttendConfig,
   CourseAttendanceResult,
   CourseEntry,
   NotifyCheckResponse,
@@ -13,13 +14,16 @@ import {
   clearWebhook,
   getAttendance,
   getAuthStatus,
+  getAutoAttend,
   getCourses,
   getSession,
   getTasks,
   getWebhook,
   login,
   logout,
+  runAutoAttend,
   runNotifyCheck,
+  saveAutoAttend,
   saveCourses,
   saveSession,
   saveWebhook,
@@ -28,6 +32,7 @@ import {
   testWebhook
 } from "./api";
 import { AttendanceList } from "./components/AttendanceList";
+import { AutoAttendPanel } from "./components/AutoAttendPanel";
 import { CoursesHub } from "./components/CoursesHub";
 import { CourseSyncPanel } from "./components/CourseSyncPanel";
 import { BrandMark, IconAlert } from "./components/Icons";
@@ -80,6 +85,17 @@ export function App() {
   const [webhookNotice, setWebhookNotice] = useState<string | null>(null);
   const [notifySummary, setNotifySummary] = useState<NotifyCheckResponse | null>(null);
 
+  const [autoAttend, setAutoAttend] = useState<AutoAttendConfig>({
+    enabled: false,
+    updatedAt: null,
+    lastRunAt: null,
+    recentRuns: []
+  });
+  const [autoAttendBusy, setAutoAttendBusy] = useState(false);
+  const [autoAttendError, setAutoAttendError] = useState<string | null>(null);
+  const [autoAttendNotice, setAutoAttendNotice] = useState<string | null>(null);
+  const [autoAttendSummary, setAutoAttendSummary] = useState<NotifyCheckResponse | null>(null);
+
   const [sessionBusy, setSessionBusy] = useState(false);
   const [coursesBusy, setCoursesBusy] = useState(false);
   const [attendanceBusy, setAttendanceBusy] = useState(false);
@@ -129,10 +145,11 @@ export function App() {
   }, [view]);
 
   const loadProtectedState = useCallback(async () => {
-    const [sessRes, coursesRes, webhookRes] = await Promise.all([
+    const [sessRes, coursesRes, webhookRes, autoRes] = await Promise.all([
       getSession(false),
       getCourses(),
-      getWebhook()
+      getWebhook(),
+      getAutoAttend()
     ]);
     if (sessRes.ok) {
       setSession(sessRes.data);
@@ -146,6 +163,8 @@ export function App() {
     else setCoursesError(coursesRes.error.message);
     if (webhookRes.ok) setWebhook(webhookRes.data);
     else setWebhookError(webhookRes.error.message);
+    if (autoRes.ok) setAutoAttend(autoRes.data);
+    else setAutoAttendError(autoRes.error.message);
   }, []);
 
   useEffect(() => {
@@ -297,10 +316,65 @@ export function App() {
     setNotifySummary(res.data);
     if (res.data.expiredAlertSent) {
       markSessionExpired("MoodleSession expired; expiry alert sent to Discord");
-    } else if (res.data.alertsSent > 0) {
-      setWebhookNotice(`Sent alert for ${res.data.alertsSent} open session(s)`);
+    } else if (res.data.alertsSent > 0 || res.data.autoSubmitted > 0) {
+      const parts: string[] = [];
+      if (res.data.autoSubmitted > 0) parts.push(`auto-recorded ${res.data.autoSubmitted}`);
+      if (res.data.alertsSent > 0) parts.push(`sent alert for ${res.data.alertsSent} session(s)`);
+      setWebhookNotice(parts.join(" · "));
     } else {
       setWebhookNotice("No new open sessions to alert");
+    }
+  }
+
+  async function handleToggleAutoAttend(enabled: boolean): Promise<void> {
+    setAutoAttendBusy(true);
+    setAutoAttendError(null);
+    setAutoAttendNotice(null);
+    const res = await saveAutoAttend(enabled);
+    setAutoAttendBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") {
+        setAuth({ authRequired: true, authenticated: false });
+      }
+      setAutoAttendError(res.error.message);
+      return;
+    }
+    setAutoAttend(res.data);
+    setAutoAttendNotice(enabled ? "Scheduled auto-attendance enabled" : "Scheduled auto-attendance turned off");
+  }
+
+  async function handleRunAutoAttend(): Promise<void> {
+    setAutoAttendBusy(true);
+    setAutoAttendError(null);
+    setAutoAttendNotice(null);
+    const res = await runAutoAttend();
+    setAutoAttendBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") {
+        setAuth({ authRequired: true, authenticated: false });
+      } else if (res.error.code === "SESSION_EXPIRED" || res.error.code === "SESSION_MISSING") {
+        markSessionExpired(res.error.message);
+      } else {
+        setAutoAttendError(res.error.message);
+      }
+      return;
+    }
+    setAutoAttendSummary(res.data);
+    const refreshedConfig = await getAutoAttend();
+    if (refreshedConfig.ok) setAutoAttend(refreshedConfig.data);
+    if (res.data.expiredAlertSent) {
+      markSessionExpired("MoodleSession expired; expiry alert sent to Discord");
+    } else if (res.data.autoSubmitted > 0) {
+      setAutoAttendNotice(`Recorded ${res.data.autoSubmitted} session(s)`);
+      if (results.length > 0) {
+        void handleRefreshAttendance();
+      }
+    } else if (res.data.skippedPassword > 0) {
+      setAutoAttendNotice(`Skipped ${res.data.skippedPassword} password-protected session(s)`);
+    } else if (res.data.autoFailed > 0) {
+      setAutoAttendError(`Failed to record ${res.data.autoFailed} session(s)`);
+    } else {
+      setAutoAttendNotice("No open passwordless sessions found");
     }
   }
 
@@ -626,6 +700,18 @@ export function App() {
                     onSaveCourses={handleSaveCourses}
                   />
 
+                  <AutoAttendPanel
+                    config={autoAttend}
+                    busy={autoAttendBusy}
+                    sessionReady={sessionReady}
+                    courseCount={courses.length}
+                    error={autoAttendError}
+                    notice={autoAttendNotice}
+                    lastSummary={autoAttendSummary}
+                    onToggle={handleToggleAutoAttend}
+                    onRunNow={handleRunAutoAttend}
+                  />
+
                   <WebhookPanel
                     status={webhook}
                     busy={webhookBusy}
@@ -677,7 +763,7 @@ export function App() {
       <footer className={styles.footer}>
         <span>SPeCTRUM Attendance</span>
         <span className={styles.monoMeta}>
-          {auth.authRequired ? "Private deployment · alert-only Discord webhook" : "Local or private Vercel deployment"}
+          {auth.authRequired ? "Private deployment · Discord alerts & optional auto-attendance" : "Local or private Vercel deployment"}
         </span>
       </footer>
     </div>

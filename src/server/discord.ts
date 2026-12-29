@@ -107,3 +107,41 @@ export function formatOpenSessionsEmbed(
 
   return { embeds: [embed] };
 }
+
+export function formatAutoSubmittedEmbed(
+  items: Array<{
+    courseName: string;
+    attendanceUrl: string;
+    session: OpenSession;
+    recordedStatus: string;
+  }>,
+  appUrl?: string
+): DiscordWebhookPayload {
+  const fields = items.slice(0, 10).map((item) => ({
+    name: item.courseName,
+    value: [
+      `${item.session.dateLabel} — ${item.session.description}`,
+      `Recorded: ${item.recordedStatus}`,
+      `[Open SPeCTRUM](${item.attendanceUrl})`
+    ].join("\n"),
+    inline: false
+  }));
+
+  const embed: Record<string, unknown> = {
+    title:
+      items.length === 1
+        ? "Auto-recorded 1 SPeCTRUM attendance session"
+        : `Auto-recorded ${items.length} SPeCTRUM attendance sessions`,
+    color: 0x15803d,
+    fields,
+    timestamp: new Date().toISOString()
+  };
+
+  if (appUrl) {
+    embed.description = `View recent auto-attendance runs in [SPeCTRUM Attendance](${appUrl}).`;
+  } else {
+    embed.description = "Attendance was automatically submitted on SPeCTRUM.";
+  }
+
+  return { embeds: [embed] };
+}

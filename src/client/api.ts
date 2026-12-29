@@ -2,6 +2,7 @@ import type {
   ApiResponse,
   AttendanceCheckResponse,
   AuthStatus,
+  AutoAttendConfig,
   CourseEntry,
   NotifyCheckResponse,
   SessionStatus,
@@ -84,6 +85,21 @@ export function testWebhook(): Promise<ApiResponse<{ sent: true }>> {
 
 export function runNotifyCheck(): Promise<ApiResponse<NotifyCheckResponse>> {
   return request<NotifyCheckResponse>("/api/notifications/check", { method: "POST" });
+}
+
+export function getAutoAttend(): Promise<ApiResponse<AutoAttendConfig>> {
+  return request<AutoAttendConfig>("/api/auto-attend");
+}
+
+export function saveAutoAttend(enabled: boolean): Promise<ApiResponse<AutoAttendConfig>> {
+  return request<AutoAttendConfig>("/api/auto-attend", {
+    method: "PUT",
+    body: JSON.stringify({ enabled })
+  });
+}
+
+export function runAutoAttend(): Promise<ApiResponse<NotifyCheckResponse>> {
+  return request<NotifyCheckResponse>("/api/auto-attend/run", { method: "POST" });
 }
 
 export function getCourses(): Promise<ApiResponse<CourseEntry[]>> {
