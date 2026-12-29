@@ -7,6 +7,8 @@ const ALLOWED_PATH_PREFIXES = [
   "/course/",
   "/lib/ajax/service.php",
   "/mod/attendance/",
+  "/mod/folder/",
+  "/mod/forum/",
   "/admin/tool/mobile/",
   "/webservice/rest/server.php"
 ];
@@ -278,6 +280,20 @@ export function createSpectrumClient(fetchImpl: typeof fetch = fetch) {
     async fetchAttendanceAllSessionsPage(token: string, attendanceUrl: string): Promise<string> {
       const url = validateSpectrumUrl(attendanceUrl, ["/mod/attendance/view.php"]);
       url.searchParams.set("view", "5");
+      const res = await sendRequest(token, url, { method: "GET" }, 2);
+      assertAuthenticatedHtml(res.body);
+      return res.body;
+    },
+
+    async fetchFolderPage(token: string, folderUrl: string): Promise<string> {
+      const url = validateSpectrumUrl(folderUrl, ["/mod/folder/view.php"]);
+      const res = await sendRequest(token, url, { method: "GET" }, 2);
+      assertAuthenticatedHtml(res.body);
+      return res.body;
+    },
+
+    async fetchForumPage(token: string, forumUrl: string): Promise<string> {
+      const url = validateSpectrumUrl(forumUrl, ["/mod/forum/view.php"]);
       const res = await sendRequest(token, url, { method: "GET" }, 2);
       assertAuthenticatedHtml(res.body);
       return res.body;

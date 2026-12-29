@@ -4,6 +4,7 @@ import type {
   AutoAttendConfig,
   CourseAttendanceResult,
   CourseEntry,
+  CourseUpdateItem,
   MayaTimetable,
   MayaTimetableSlot,
   NotifyCheckResponse,
@@ -14,6 +15,7 @@ import type {
 } from "../shared/types";
 import {
   cancelRemoteLogin,
+  checkUpdates,
   clearMaya,
   clearSession,
   clearWebhook,
@@ -25,6 +27,7 @@ import {
   getRemoteLoginStatus,
   getSession,
   getTasks,
+  getUpdates,
   getWebhook,
   login,
   logout,
@@ -52,11 +55,12 @@ import { LandingPage } from "./components/LandingPage";
 import { SessionBar } from "./components/SessionBar";
 import { TasksPanel } from "./components/TasksPanel";
 import { TimetablePanel } from "./components/TimetablePanel";
+import { UpdatesPanel } from "./components/UpdatesPanel";
 import { WebhookPanel } from "./components/WebhookPanel";
 import styles from "./styles.module.css";
 
 type ViewMode = "overview" | "dashboard";
-type DashboardTab = "attendance" | "timetable" | "tasks" | "courses";
+type DashboardTab = "attendance" | "timetable" | "updates" | "tasks" | "courses";
 
 function readViewFromHash(): ViewMode {
   return window.location.hash === "#dashboard" ? "dashboard" : "overview";
@@ -100,6 +104,13 @@ export function App() {
   const [tasksLoaded, setTasksLoaded] = useState(false);
   const [tasksBusy, setTasksBusy] = useState(false);
   const [tasksError, setTasksError] = useState<string | null>(null);
+
+  const [updates, setUpdates] = useState<CourseUpdateItem[]>([]);
+  const [updatesBaselineComplete, setUpdatesBaselineComplete] = useState(false);
+  const [updatesLastCheckedAt, setUpdatesLastCheckedAt] = useState<string | null>(null);
+  const [updatesBusy, setUpdatesBusy] = useState(false);
+  const [updatesError, setUpdatesError] = useState<string | null>(null);
+  const [updatesNotice, setUpdatesNotice] = useState<string | null>(null);
 
   const [webhook, setWebhook] = useState<WebhookStatus>({
     configured: false,
@@ -171,13 +182,14 @@ export function App() {
   }, [view]);
 
   const loadProtectedState = useCallback(async () => {
-    const [sessRes, coursesRes, webhookRes, autoRes, mayaRes, remoteRes] = await Promise.all([
+    const [sessRes, coursesRes, webhookRes, autoRes, mayaRes, remoteRes, updatesRes] = await Promise.all([
       getSession(false),
       getCourses(),
       getWebhook(),
       getAutoAttend(),
       getMaya(),
-      getRemoteLoginStatus()
+      getRemoteLoginStatus(),
+      getUpdates()
     ]);
     if (sessRes.ok) {
       setSession(sessRes.data);
@@ -196,6 +208,13 @@ export function App() {
     if (mayaRes.ok) setMaya(mayaRes.data);
     else setMayaError(mayaRes.error.message);
     if (remoteRes.ok) setRemoteLoginAvailable(remoteRes.data.available);
+    if (updatesRes.ok) {
+      setUpdates(updatesRes.data.recentUpdates);
+      setUpdatesBaselineComplete(updatesRes.data.baselineComplete);
+      setUpdatesLastCheckedAt(updatesRes.data.lastCheckedAt);
+    } else {
+      setUpdatesError(updatesRes.error.message);
+    }
     setSessionLoaded(true);
   }, []);
 
@@ -614,6 +633,36 @@ export function App() {
     setTasksFetchedAt(res.data.fetchedAt);
   }, [markSessionExpired]);
 
+  async function handleCheckUpdates(): Promise<void> {
+    setUpdatesBusy(true);
+    setUpdatesError(null);
+    setUpdatesNotice(null);
+    const res = await checkUpdates();
+    setUpdatesBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") {
+        setAuth({ authRequired: true, authenticated: false });
+      } else if (res.error.code === "SESSION_EXPIRED" || res.error.code === "SESSION_MISSING") {
+        markSessionExpired(res.error.message);
+      } else {
+        setUpdatesError(res.error.message);
+      }
+      return;
+    }
+    setUpdates(res.data.recentUpdates);
+    setUpdatesBaselineComplete(true);
+    setUpdatesLastCheckedAt(res.data.checkedAt);
+    if (res.data.baselineInitialized) {
+      setUpdatesNotice("Baseline recorded from current courses (no Discord alerts sent).");
+    } else if (res.data.newFiles > 0 || res.data.newAnnouncements > 0) {
+      setUpdatesNotice(
+        `Found ${res.data.newFiles} new file(s) and ${res.data.newAnnouncements} announcement(s).`
+      );
+    } else {
+      setUpdatesNotice("No new files or announcements found.");
+    }
+  }
+
   async function handleSubmitAttendance(
     submitUrl: string,
     statusId: string,
@@ -982,6 +1031,16 @@ export function App() {
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={activeTab === "updates"}
+                  onClick={() => setActiveTab("updates")}
+                  className={`${styles.tabButton} ${activeTab === "updates" ? styles.tabButtonActive : ""}`}
+                >
+                  <span>Updates</span>
+                  {updates.length > 0 && <span className={styles.tabCount}>{updates.length}</span>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={activeTab === "tasks"}
                   onClick={() => setActiveTab("tasks")}
                   className={`${styles.tabButton} ${activeTab === "tasks" ? styles.tabButtonActive : ""}`}
@@ -1111,6 +1170,18 @@ export function App() {
                 onSaveSlots={handleSaveMayaSlots}
                 onClear={handleClearMaya}
                 onSyncFromSpectrum={handleSyncTimetableFromSpectrum}
+              />
+            ) : activeTab === "updates" ? (
+              <UpdatesPanel
+                updates={updates}
+                baselineComplete={updatesBaselineComplete}
+                lastCheckedAt={updatesLastCheckedAt}
+                busy={updatesBusy}
+                sessionReady={sessionReady}
+                courseCount={courses.length}
+                error={updatesError}
+                notice={updatesNotice}
+                onCheck={handleCheckUpdates}
               />
             ) : activeTab === "tasks" ? (
               <TasksPanel

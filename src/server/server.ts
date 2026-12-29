@@ -12,6 +12,9 @@ import type {
   AutoAttendRecord,
   CourseAttendanceResult,
   CourseEntry,
+  CourseUpdateItem,
+  CourseUpdatesCheckResponse,
+  CourseUpdatesResponse,
   DayOfWeek,
   MayaTimetable,
   MayaTimetableSlot,
@@ -30,6 +33,7 @@ import type {
 } from "../shared/types.js";
 import {
   formatAutoSubmittedEmbed,
+  formatCourseUpdatesEmbed,
   formatOpenSessionsEmbed,
   maskWebhookUrl,
   sendDiscordWebhook,
@@ -45,7 +49,11 @@ import {
   parseAttendanceSchedule,
   parseAttendanceTable,
   parseCourseAttendanceLinks,
+  parseCourseMaterials,
+  parseEmbeddedAnnouncements,
   parseEnrolledCourses,
+  parseFolderFiles,
+  parseForumDiscussions,
   parseSubmissionForm,
   parseSubmissionResult,
   parseUpcomingTasks
@@ -855,15 +863,213 @@ function createNotificationRunner(options: ServerOptions = {}) {
     };
   }
 
-  return { store, spectrum, webhookFetch, scanOpenAttendance, runNotificationCheck };
+  async function runCourseUpdatesCheck(): Promise<CourseUpdatesCheckResponse> {
+    const checkedAt = new Date().toISOString();
+    let token = await store.readSession();
+    if (!token) {
+      token = await tryRefreshSession(store, spectrum);
+    }
+    if (!token) {
+      throw new AppError("SESSION_MISSING", "No MoodleSession cookie is configured", 401);
+    }
+
+    const courses = await store.readCourses();
+    const courseMap = new Map<string, string>();
+    for (const c of courses) {
+      if (!c.courseUrl || courseMap.has(c.courseUrl)) continue;
+      const baseTitle = (c.courseName.split("—")[0] ?? c.courseName).trim();
+      courseMap.set(c.courseUrl, baseTitle);
+    }
+    const uniqueCourses = [...courseMap.entries()].map(([courseUrl, courseName]) => ({
+      courseUrl,
+      courseName
+    }));
+
+    const state = await store.readUpdatesState();
+    const seenSet = new Set(state.seenIds);
+    const warnings: string[] = [];
+    const foundItems: CourseUpdateItem[] = [];
+
+    const scanCourse = async (activeToken: string, course: { courseUrl: string; courseName: string }) => {
+      const courseHtml = await spectrum.fetchCoursePage(activeToken, course.courseUrl);
+      const { resources, folderUrls, forumUrls } = parseCourseMaterials(courseHtml, course.courseUrl);
+      const items: CourseUpdateItem[] = [];
+
+      for (const r of resources) {
+        items.push({
+          id: r.url,
+          type: "file",
+          title: r.title,
+          courseName: course.courseName,
+          url: r.url,
+          detectedAt: checkedAt
+        });
+      }
+
+      for (const ann of parseEmbeddedAnnouncements(courseHtml, course.courseUrl)) {
+        items.push({
+          id: ann.id,
+          type: "announcement",
+          title: ann.title,
+          courseName: `${course.courseName} / ${ann.sectionTitle}`,
+          url: ann.url,
+          description: ann.body || undefined,
+          detectedAt: checkedAt
+        });
+      }
+
+      for (const folderUrl of folderUrls.slice(0, 5)) {
+        try {
+          const folderHtml = await spectrum.fetchFolderPage(activeToken, folderUrl);
+          for (const file of parseFolderFiles(folderHtml, folderUrl)) {
+            items.push({
+              id: file.url,
+              type: "file",
+              title: file.title,
+              courseName: course.courseName,
+              url: file.url,
+              detectedAt: checkedAt
+            });
+          }
+        } catch (err) {
+          if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
+          warnings.push(`${course.courseName}: skipped folder (${err instanceof Error ? err.message : "error"})`);
+        }
+      }
+
+      for (const forumUrl of forumUrls) {
+        try {
+          const forumHtml = await spectrum.fetchForumPage(activeToken, forumUrl);
+          const parsedForum = parseForumDiscussions(forumHtml, forumUrl);
+          if (!parsedForum.isAnnouncement) continue;
+          for (const topic of parsedForum.topics) {
+            items.push({
+              id: topic.url,
+              type: "announcement",
+              title: topic.title,
+              courseName: `${course.courseName} / ${parsedForum.forumTitle}`,
+              url: topic.url,
+              detectedAt: checkedAt
+            });
+          }
+        } catch (err) {
+          if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
+          warnings.push(`${course.courseName}: skipped forum (${err instanceof Error ? err.message : "error"})`);
+        }
+      }
+
+      return items;
+    };
+
+    const runScanPass = async (activeToken: string) =>
+      mapWithConcurrency(uniqueCourses, UPSTREAM_CONCURRENCY, async (course) => {
+        try {
+          return await scanCourse(activeToken, course);
+        } catch (err) {
+          if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
+          warnings.push(`${course.courseName}: ${err instanceof Error ? err.message : "scan error"}`);
+          return [] as CourseUpdateItem[];
+        }
+      });
+
+    let results: CourseUpdateItem[][];
+    try {
+      results = await runScanPass(token);
+    } catch (err) {
+      if (err instanceof AppError && err.code === "SESSION_EXPIRED") {
+        const refreshed = await tryRefreshSession(store, spectrum);
+        if (!refreshed) throw err;
+        token = refreshed;
+        results = await runScanPass(token);
+      } else {
+        throw err;
+      }
+    }
+
+    const dedupIds = new Set<string>();
+    for (const item of results.flat()) {
+      if (dedupIds.has(item.id)) continue;
+      dedupIds.add(item.id);
+      foundItems.push(item);
+    }
+
+    if (!state.baselineComplete) {
+      const nextSeen = [...new Set([...state.seenIds, ...foundItems.map((i) => i.id)])];
+      const recentUpdates = foundItems.slice(0, 15);
+      await store.writeUpdatesState({
+        baselineComplete: true,
+        seenIds: nextSeen,
+        recentUpdates,
+        lastCheckedAt: checkedAt
+      });
+      return {
+        checkedCourses: uniqueCourses.length,
+        newFiles: 0,
+        newAnnouncements: 0,
+        baselineInitialized: true,
+        alertsSent: 0,
+        warnings,
+        recentUpdates,
+        checkedAt
+      };
+    }
+
+    const newItems = foundItems.filter((item) => !seenSet.has(item.id));
+    const newFiles = newItems.filter((item) => item.type === "file").length;
+    const newAnnouncements = newItems.filter((item) => item.type === "announcement").length;
+    let alertsSent = 0;
+
+    if (newItems.length > 0) {
+      const webhookUrl = await store.readWebhookUrl();
+      if (webhookUrl) {
+        const payload = formatCourseUpdatesEmbed(newItems, process.env.APP_ORIGIN);
+        if (payload.embeds && payload.embeds.length > 0) {
+          await sendDiscordWebhook(webhookUrl, payload, webhookFetch);
+          alertsSent = newItems.length;
+        }
+      }
+    }
+
+    const updatedRecent = [...newItems, ...state.recentUpdates].slice(0, 50);
+    await store.writeUpdatesState({
+      baselineComplete: true,
+      seenIds: [...state.seenIds, ...newItems.map((i) => i.id)],
+      recentUpdates: updatedRecent,
+      lastCheckedAt: checkedAt
+    });
+
+    return {
+      checkedCourses: uniqueCourses.length,
+      newFiles,
+      newAnnouncements,
+      baselineInitialized: false,
+      alertsSent,
+      warnings,
+      recentUpdates: updatedRecent,
+      checkedAt
+    };
+  }
+
+  return { store, spectrum, webhookFetch, scanOpenAttendance, runNotificationCheck, runCourseUpdatesCheck };
 }
 
 export async function runScheduledNotificationCheck(options: ServerOptions = {}): Promise<NotifyCheckResponse> {
   return createNotificationRunner(options).runNotificationCheck();
 }
 
+export async function runScheduledUpdatesCheck(options: ServerOptions = {}): Promise<CourseUpdatesCheckResponse> {
+  return createNotificationRunner(options).runCourseUpdatesCheck();
+}
+
 export function createRequestHandler(options: ServerOptions = {}) {
-  const { store, spectrum, webhookFetch, scanOpenAttendance, runNotificationCheck } = createNotificationRunner(options);
+  const {
+    store,
+    spectrum,
+    webhookFetch,
+    scanOpenAttendance,
+    runNotificationCheck,
+    runCourseUpdatesCheck
+  } = createNotificationRunner(options);
   const steel = options.steelClient ?? createSteelClient();
   const clientDistDir = options.clientDistDir ?? path.resolve(process.cwd(), "dist/client");
 
@@ -1496,6 +1702,22 @@ export function createRequestHandler(options: ServerOptions = {}) {
           tasks: parseUpcomingTasks(ajaxJson),
           fetchedAt: new Date().toISOString()
         });
+        return;
+      }
+
+      if (pathname === "/api/updates" && method === "GET") {
+        const state = await store.readUpdatesState();
+        sendOk<CourseUpdatesResponse>(res, {
+          baselineComplete: state.baselineComplete,
+          recentUpdates: state.recentUpdates,
+          lastCheckedAt: state.lastCheckedAt
+        });
+        return;
+      }
+
+      if (pathname === "/api/updates/check" && method === "POST") {
+        const summary = await runCourseUpdatesCheck();
+        sendOk<CourseUpdatesCheckResponse>(res, summary);
         return;
       }
 

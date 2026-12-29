@@ -167,3 +167,30 @@ export interface RemoteMayaPollResponse {
   status: "pending" | "connected" | "expired";
   timetable?: MayaTimetable;
 }
+
+export interface CourseUpdateItem {
+  id: string;
+  type: "file" | "announcement";
+  title: string;
+  courseName: string;
+  url: string;
+  description?: string;
+  detectedAt: string;
+}
+
+export interface CourseUpdatesResponse {
+  baselineComplete: boolean;
+  recentUpdates: CourseUpdateItem[];
+  lastCheckedAt: string | null;
+}
+
+export interface CourseUpdatesCheckResponse {
+  checkedCourses: number;
+  newFiles: number;
+  newAnnouncements: number;
+  baselineInitialized: boolean;
+  alertsSent: number;
+  warnings: string[];
+  recentUpdates: CourseUpdateItem[];
+  checkedAt: string;
+}

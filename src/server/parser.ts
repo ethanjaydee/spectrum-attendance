@@ -1,4 +1,5 @@
 // shortcut: provisional Moodle 4.x mod_attendance selectors, update after live spectrum.um.edu.my HTML capture
+import crypto from "node:crypto";
 import * as cheerio from "cheerio";
 import type {
   ApiErrorCode,
@@ -789,4 +790,216 @@ export function parseAttendanceSchedule(
   }
 
   return [];
+}
+
+const ANNOUNCEMENT_KEYWORD_RE = /announc|pengum/i;
+
+export function isAnnouncementForumTitle(title: string): boolean {
+  return ANNOUNCEMENT_KEYWORD_RE.test(title);
+}
+
+export function canonicalDiscussionUrl(rawHref: string, baseUrl: string): string | null {
+  try {
+    const resolved = new URL(rawHref, baseUrl);
+    if (resolved.origin !== SPECTRUM_ORIGIN || !resolved.pathname.includes("/mod/forum/discuss.php")) {
+      return null;
+    }
+    const id = resolved.searchParams.get("d");
+    if (!id || !/^\d+$/.test(id)) return null;
+    return `${resolved.origin}${resolved.pathname}?d=${id}`;
+  } catch {
+    return null;
+  }
+}
+
+function cleanLinkTitle($: cheerio.CheerioAPI, el: Parameters<cheerio.CheerioAPI>[0], fallbackUrl: string): string {
+  const clone = $(el).find(".instancename").first().clone();
+  if (clone.length > 0) {
+    clone.children(".accesshide").remove();
+    const text = clone.text().replace(/\s+/g, " ").trim();
+    if (text) return text;
+  }
+  const direct = $(el).text().replace(/\s+/g, " ").trim();
+  if (direct) return direct;
+  try {
+    const lastSeg = new URL(fallbackUrl).pathname.split("/").pop() ?? "";
+    return decodeURIComponent(lastSeg).trim();
+  } catch {
+    return "";
+  }
+}
+
+export function parseCourseMaterials(
+  html: string,
+  baseUrl: string
+): {
+  resources: Array<{ title: string; url: string }>;
+  folderUrls: string[];
+  forumUrls: string[];
+} {
+  const $ = cheerio.load(html);
+  const resourceSeen = new Set<string>();
+  const folderSeen = new Set<string>();
+  const forumSeen = new Set<string>();
+
+  const resources: Array<{ title: string; url: string }> = [];
+  const folderUrls: string[] = [];
+  const forumUrls: string[] = [];
+
+  const resourceSelector =
+    'a[href*="/mod/resource/"], a[href*="/mod/folder/"], a[href*="/mod/assign/"], a[href*="/pluginfile.php/"]';
+  $(resourceSelector).each((_, el) => {
+    const rawHref = $(el).attr("href");
+    if (!rawHref) return;
+    let resolved: URL;
+    try {
+      resolved = new URL(rawHref, baseUrl);
+    } catch {
+      return;
+    }
+    if (resolved.origin !== SPECTRUM_ORIGIN || resolved.search.includes("action=")) return;
+    const href = resolved.href;
+    if (resourceSeen.has(href)) return;
+    const title = cleanLinkTitle($, el, href);
+    if (!title) return;
+    resourceSeen.add(href);
+    resources.push({ title, url: href });
+  });
+
+  $('a[href*="/mod/folder/view.php"]').each((_, el) => {
+    const rawHref = $(el).attr("href");
+    if (!rawHref) return;
+    try {
+      const resolved = new URL(rawHref, baseUrl);
+      if (resolved.origin !== SPECTRUM_ORIGIN || folderSeen.has(resolved.href)) return;
+      folderSeen.add(resolved.href);
+      folderUrls.push(resolved.href);
+    } catch {
+      // ignore invalid URL
+    }
+  });
+
+  $('a[href*="/mod/forum/view.php"]').each((_, el) => {
+    const rawHref = $(el).attr("href");
+    if (!rawHref) return;
+    const title = cleanLinkTitle($, el, rawHref);
+    if (!isAnnouncementForumTitle(title)) return;
+    try {
+      const resolved = new URL(rawHref, baseUrl);
+      if (resolved.origin !== SPECTRUM_ORIGIN || forumSeen.has(resolved.href)) return;
+      forumSeen.add(resolved.href);
+      forumUrls.push(resolved.href);
+    } catch {
+      // ignore invalid URL
+    }
+  });
+
+  return { resources, folderUrls, forumUrls };
+}
+
+export function parseFolderFiles(html: string, baseUrl: string): Array<{ title: string; url: string }> {
+  const $ = cheerio.load(html);
+  const seen = new Set<string>();
+  const files: Array<{ title: string; url: string }> = [];
+
+  $('a[href*="/pluginfile.php/"]').each((_, el) => {
+    const rawHref = $(el).attr("href");
+    if (!rawHref) return;
+    let resolved: URL;
+    try {
+      resolved = new URL(rawHref, baseUrl);
+    } catch {
+      return;
+    }
+    if (resolved.origin !== SPECTRUM_ORIGIN || resolved.search.includes("action=") || seen.has(resolved.href)) {
+      return;
+    }
+    const title = cleanLinkTitle($, el, resolved.href);
+    if (!title) return;
+    seen.add(resolved.href);
+    files.push({ title, url: resolved.href });
+  });
+
+  return files;
+}
+
+export function parseForumDiscussions(
+  html: string,
+  baseUrl: string
+): { isAnnouncement: boolean; forumTitle: string; topics: Array<{ title: string; url: string }> } {
+  const $ = cheerio.load(html);
+  const forumTitle = ($("h1, h2").first().text().trim() || $("title").text().split("|")[0]?.trim() || "Announcements");
+  if (!isAnnouncementForumTitle(forumTitle)) {
+    return { isAnnouncement: false, forumTitle, topics: [] };
+  }
+  const seen = new Set<string>();
+  const topics: Array<{ title: string; url: string }> = [];
+
+  $('a[href*="/mod/forum/discuss.php"]').each((_, el) => {
+    const rawHref = $(el).attr("href");
+    const title = $(el).text().replace(/\s+/g, " ").trim();
+    if (!rawHref || !title) return;
+    const topicUrl = canonicalDiscussionUrl(rawHref, baseUrl);
+    if (!topicUrl || seen.has(topicUrl)) return;
+    seen.add(topicUrl);
+    topics.push({ title, url: topicUrl });
+  });
+
+  return { isAnnouncement: true, forumTitle, topics };
+}
+
+export function parseEmbeddedAnnouncements(
+  html: string,
+  courseUrl: string
+): Array<{ id: string; sectionTitle: string; title: string; body: string; url: string }> {
+  const $ = cheerio.load(html);
+  const items: Array<{ id: string; sectionTitle: string; title: string; body: string; url: string }> = [];
+  let coursePath = courseUrl;
+  try {
+    coursePath = new URL(courseUrl).pathname;
+  } catch {
+    // keep raw courseUrl
+  }
+
+  $("li.section").each((_, section) => {
+    const sectionTitle = $(section)
+      .find(".sectionname, h3.sectionname, h3")
+      .first()
+      .text()
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!isAnnouncementForumTitle(sectionTitle)) return;
+
+    const sectionId = $(section).attr("id") || sectionTitle;
+    const paragraphs = $(section).find("p").toArray();
+    for (let i = 0; i < paragraphs.length; i++) {
+      const p = paragraphs[i];
+      if (!p) continue;
+      const heading = $(p).find("strong, b").first().text().replace(/\s+/g, " ").trim();
+      if (!heading) continue;
+
+      const bodyParts: string[] = [];
+      for (let j = i + 1; j < paragraphs.length; j++) {
+        const nextP = paragraphs[j];
+        if (!nextP) continue;
+        if ($(nextP).find("strong, b").length > 0) break;
+        const text = $(nextP).text().replace(/\s+/g, " ").trim();
+        if (text) bodyParts.push(text);
+      }
+      const body = bodyParts.join(" ");
+      const hash = crypto
+        .createHash("sha256")
+        .update(JSON.stringify([coursePath, sectionId, heading, body]), "utf8")
+        .digest("hex");
+      items.push({
+        id: `embedded-announcement:${hash}`,
+        sectionTitle,
+        title: heading,
+        body,
+        url: `${courseUrl}#${encodeURIComponent(sectionId)}`
+      });
+    }
+  });
+
+  return items;
 }

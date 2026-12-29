@@ -12,7 +12,11 @@ import {
   parseAttendanceSchedule,
   parseAttendanceTable,
   parseCourseAttendanceLinks,
+  parseCourseMaterials,
+  parseEmbeddedAnnouncements,
   parseEnrolledCourses,
+  parseFolderFiles,
+  parseForumDiscussions,
   parseMobileLaunchToken,
   parseSubmissionForm,
   parseSubmissionResult,
@@ -371,5 +375,57 @@ describe("parser", () => {
     ]);
     expect(deduped).toHaveLength(1);
     expect(deduped[0]).toMatchObject({ startTime: "17:00", endTime: "19:00" });
+  });
+
+  it("parses course materials, folder files, forum topics, and EN/MY embedded announcements", () => {
+    const courseHtml = `
+      <ul>
+        <li class="section" id="section-1">
+          <h3 class="sectionname">Pengumuman Penting</h3>
+          <p><strong>Class Moved Online</strong></p>
+          <p>Please join via Teams link at 10am.</p>
+          <a href="https://spectrum.um.edu.my/mod/resource/view.php?id=101"><span class="instancename">Week 1 Slides<span class="accesshide"> File</span></span></a>
+          <a href="https://spectrum.um.edu.my/mod/folder/view.php?id=202"><span class="instancename">Lab Files</span></a>
+          <a href="https://spectrum.um.edu.my/mod/forum/view.php?id=303"><span class="instancename">Announcements</span></a>
+          <a href="https://spectrum.um.edu.my/mod/forum/view.php?id=304"><span class="instancename">General Chat</span></a>
+          <a href="https://spectrum.um.edu.my/mod/resource/view.php?id=105&action=edit">Ignore Action</a>
+        </li>
+      </ul>
+    `;
+    const materials = parseCourseMaterials(courseHtml, "https://spectrum.um.edu.my/course/view.php?id=151");
+    expect(materials.resources.map((r) => r.title)).toEqual(["Week 1 Slides", "Lab Files"]);
+    expect(materials.folderUrls).toEqual(["https://spectrum.um.edu.my/mod/folder/view.php?id=202"]);
+    expect(materials.forumUrls).toEqual(["https://spectrum.um.edu.my/mod/forum/view.php?id=303"]);
+
+    const embedded = parseEmbeddedAnnouncements(courseHtml, "https://spectrum.um.edu.my/course/view.php?id=151");
+    expect(embedded).toHaveLength(1);
+    expect(embedded[0]).toMatchObject({
+      title: "Class Moved Online",
+      body: "Please join via Teams link at 10am.",
+      sectionTitle: "Pengumuman Penting"
+    });
+    expect(embedded[0]?.id.startsWith("embedded-announcement:")).toBe(true);
+
+    const folderHtml = `
+      <a href="https://spectrum.um.edu.my/pluginfile.php/12/mod_folder/content/0/lab1.pdf">lab1.pdf</a>
+      <a href="https://evil.example/pluginfile.php/12/bad.pdf">bad.pdf</a>
+    `;
+    expect(parseFolderFiles(folderHtml, "https://spectrum.um.edu.my/mod/folder/view.php?id=202")).toEqual([
+      {
+        title: "lab1.pdf",
+        url: "https://spectrum.um.edu.my/pluginfile.php/12/mod_folder/content/0/lab1.pdf"
+      }
+    ]);
+
+    const forumHtml = `
+      <h1>Announcements</h1>
+      <a href="https://spectrum.um.edu.my/mod/forum/discuss.php?d=555&amp;parent=1">Midterm Date</a>
+      <a href="https://spectrum.um.edu.my/mod/forum/discuss.php?d=555">Midterm Date duplicate</a>
+    `;
+    const forum = parseForumDiscussions(forumHtml, "https://spectrum.um.edu.my/mod/forum/view.php?id=303");
+    expect(forum.isAnnouncement).toBe(true);
+    expect(forum.topics).toEqual([
+      { title: "Midterm Date", url: "https://spectrum.um.edu.my/mod/forum/discuss.php?d=555" }
+    ]);
   });
 });

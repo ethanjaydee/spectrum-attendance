@@ -4,6 +4,8 @@ import type {
   AuthStatus,
   AutoAttendConfig,
   CourseEntry,
+  CourseUpdatesCheckResponse,
+  CourseUpdatesResponse,
   MayaTimetable,
   MayaTimetableSlot,
   NotifyCheckResponse,
@@ -157,6 +159,14 @@ export function clearMaya(): Promise<ApiResponse<MayaTimetable>> {
 
 export function syncTimetableFromSpectrum(): Promise<ApiResponse<MayaTimetable>> {
   return request<MayaTimetable>("/api/timetable/sync", { method: "POST" });
+}
+
+export function getUpdates(): Promise<ApiResponse<CourseUpdatesResponse>> {
+  return request<CourseUpdatesResponse>("/api/updates");
+}
+
+export function checkUpdates(): Promise<ApiResponse<CourseUpdatesCheckResponse>> {
+  return request<CourseUpdatesCheckResponse>("/api/updates/check", { method: "POST" });
 }
 
 export function getRemoteLoginStatus(): Promise<ApiResponse<RemoteLoginStatus>> {

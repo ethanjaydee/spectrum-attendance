@@ -1,6 +1,9 @@
 import { handleSchedule } from "@vercel/schedules";
 import { AppError } from "../../src/server/parser.js";
-import { runScheduledNotificationCheck } from "../../src/server/server.js";
+import {
+  runScheduledNotificationCheck,
+  runScheduledUpdatesCheck
+} from "../../src/server/server.js";
 
 const STALE_RUN_MS = 50 * 60 * 1000;
 
@@ -20,8 +23,19 @@ export const POST = handleSchedule(async (metadata) => {
   } catch (err) {
     if (err instanceof AppError && err.code === "VALIDATION_ERROR") {
       console.log(`[schedule:${metadata.name}] skipped: ${err.message}`);
-      return;
+    } else {
+      throw err;
     }
-    throw err;
+  }
+
+  try {
+    const updates = await runScheduledUpdatesCheck();
+    console.log(
+      `[schedule:${metadata.name}] updates ${metadata.executionId}: courses=${updates.checkedCourses} baseline=${updates.baselineInitialized} newFiles=${updates.newFiles} newAnnouncements=${updates.newAnnouncements} alerts=${updates.alertsSent}`
+    );
+  } catch (err) {
+    console.log(
+      `[schedule:${metadata.name}] updates skipped: ${err instanceof Error ? err.message : "error"}`
+    );
   }
 });

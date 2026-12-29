@@ -5,6 +5,7 @@ import type {
   AutoAttendConfig,
   AutoAttendRecord,
   CourseEntry,
+  CourseUpdateItem,
   MayaTimetable,
   MayaTimetableSlot
 } from "../shared/types.js";
@@ -147,6 +148,45 @@ const DEFAULT_AUTO_ATTEND: AutoAttendConfig = {
   recentRuns: []
 };
 
+export interface CourseUpdatesState {
+  baselineComplete: boolean;
+  seenIds: string[];
+  recentUpdates: CourseUpdateItem[];
+  lastCheckedAt: string | null;
+}
+
+const MAX_SEEN_UPDATE_IDS = 2000;
+const MAX_RECENT_UPDATES = 50;
+
+const DEFAULT_UPDATES_STATE: CourseUpdatesState = {
+  baselineComplete: false,
+  seenIds: [],
+  recentUpdates: [],
+  lastCheckedAt: null
+};
+
+function normalizeUpdatesState(raw: unknown): CourseUpdatesState {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_UPDATES_STATE, seenIds: [], recentUpdates: [] };
+  }
+  const parsed = raw as Partial<CourseUpdatesState>;
+  const seenIds = Array.isArray(parsed.seenIds)
+    ? parsed.seenIds.filter((id): id is string => typeof id === "string" && id.length > 0).slice(-MAX_SEEN_UPDATE_IDS)
+    : [];
+  const recentUpdates = Array.isArray(parsed.recentUpdates)
+    ? (parsed.recentUpdates.filter((item) => item && typeof item === "object") as CourseUpdateItem[]).slice(
+        0,
+        MAX_RECENT_UPDATES
+      )
+    : [];
+  return {
+    baselineComplete: Boolean(parsed.baselineComplete),
+    seenIds,
+    recentUpdates,
+    lastCheckedAt: typeof parsed.lastCheckedAt === "string" ? parsed.lastCheckedAt : null
+  };
+}
+
 const DEFAULT_MAYA: MayaTimetable = {
   slots: [],
   syncedAt: null
@@ -197,6 +237,7 @@ export function createStore(overrideDir?: string) {
   const notifyPath = path.join(dataDir, "notifications.json");
   const autoAttendPath = path.join(dataDir, "auto-attend.json");
   const mayaPath = path.join(dataDir, "maya.json");
+  const updatesPath = path.join(dataDir, "updates.json");
 
   return {
     dataDir,
@@ -447,6 +488,34 @@ export function createStore(overrideDir?: string) {
           throw new Error("Failed to delete MAYA timetable file");
         }
       }
+    },
+
+    async readUpdatesState(): Promise<CourseUpdatesState> {
+      if (useRedis && upstashUrl && upstashToken) {
+        const value = await redisCommand(upstashUrl, upstashToken, ["GET", "spectrum:updates"]);
+        if (typeof value !== "string" || !value) {
+          return { ...DEFAULT_UPDATES_STATE, seenIds: [], recentUpdates: [] };
+        }
+        return normalizeUpdatesState(JSON.parse(value));
+      }
+      try {
+        const raw = await fs.readFile(updatesPath, "utf8");
+        return normalizeUpdatesState(JSON.parse(raw));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          return { ...DEFAULT_UPDATES_STATE, seenIds: [], recentUpdates: [] };
+        }
+        throw new Error("Failed to read course updates state file");
+      }
+    },
+
+    async writeUpdatesState(state: CourseUpdatesState): Promise<void> {
+      const clean = normalizeUpdatesState(state);
+      if (useRedis && upstashUrl && upstashToken) {
+        await redisCommand(upstashUrl, upstashToken, ["SET", "spectrum:updates", JSON.stringify(clean)]);
+        return;
+      }
+      await writeJsonAtomic(updatesPath, clean);
     }
   };
 }

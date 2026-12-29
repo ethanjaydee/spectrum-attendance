@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { sendDiscordWebhook } from "../src/server/discord.js";
 import { createServer, runScheduledNotificationCheck } from "../src/server/server.js";
 import { createSpectrumClient } from "../src/server/spectrumClient.js";
 import type { SteelClient } from "../src/server/steel.js";
@@ -1302,5 +1303,111 @@ describe("local proxy server", () => {
         ]
       }
     });
+  });
+
+  it("retries Discord webhook HTTP 429 using Retry-After", async () => {
+    const sleepCalls: number[] = [];
+    const mockFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ retry_after: 0.25 }), { status: 429, headers: { "Retry-After": "0.5" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    await sendDiscordWebhook(
+      "https://discord.com/api/webhooks/1234567890/TOKEN_429_RETRY",
+      { content: "hello" },
+      mockFetch,
+      { sleepImpl: async (ms) => { sleepCalls.push(ms); }, minIntervalMs: 0 }
+    );
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(sleepCalls).toEqual([500]);
+  });
+
+  it("baselines course updates without alerting, then detects new files and announcements", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+    await store.writeWebhookUrl("https://discord.com/api/webhooks/1234567890/TOKEN_UPDATES_1");
+    await store.writeCourses([
+      {
+        id: "mod-111",
+        courseName: "WIX1002 FUNDAMENTALS — Attendance OCC4",
+        courseUrl: "https://spectrum.um.edu.my/course/view.php?id=151",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=111",
+        source: "synced"
+      }
+    ]);
+
+    const coursePage1 = `
+      <html>
+        <script>var M={};M.cfg={"sesskey":"abc"};</script>
+        <div class="usermenu"></div>
+        <a href="https://spectrum.um.edu.my/mod/resource/view.php?id=1"><span class="instancename">Week 1 Slides</span></a>
+        <a href="https://spectrum.um.edu.my/mod/forum/view.php?id=9"><span class="instancename">Announcements</span></a>
+      </html>
+    `;
+    const forumPage1 = `
+      <html>
+        <script>var M={};M.cfg={"sesskey":"abc"};</script>
+        <div class="usermenu"></div>
+        <h1>Announcements</h1>
+        <a href="https://spectrum.um.edu.my/mod/forum/discuss.php?d=10">Welcome</a>
+      </html>
+    `;
+    const coursePage2 = `
+      <html>
+        <script>var M={};M.cfg={"sesskey":"abc"};</script>
+        <div class="usermenu"></div>
+        <a href="https://spectrum.um.edu.my/mod/resource/view.php?id=1"><span class="instancename">Week 1 Slides</span></a>
+        <a href="https://spectrum.um.edu.my/mod/resource/view.php?id=2"><span class="instancename">Week 2 Notes</span></a>
+        <a href="https://spectrum.um.edu.my/mod/forum/view.php?id=9"><span class="instancename">Announcements</span></a>
+      </html>
+    `;
+    const forumPage2 = `
+      <html>
+        <script>var M={};M.cfg={"sesskey":"abc"};</script>
+        <div class="usermenu"></div>
+        <h1>Announcements</h1>
+        <a href="https://spectrum.um.edu.my/mod/forum/discuss.php?d=10">Welcome</a>
+        <a href="https://spectrum.um.edu.my/mod/forum/discuss.php?d=11">Quiz Moved to Friday</a>
+      </html>
+    `;
+
+    let run = 1;
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/course/view.php?id=151")) {
+        return new Response(run === 1 ? coursePage1 : coursePage2, { status: 200 });
+      }
+      if (url.includes("/mod/forum/view.php?id=9")) {
+        return new Response(run === 1 ? forumPage1 : forumPage2, { status: 200 });
+      }
+      return new Response("", { status: 404 });
+    });
+    webhookFetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+
+    // Baseline run sends no Discord alerts
+    const first = await fetch(`${baseUrl}/api/updates/check`, { method: "POST" });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({
+      ok: true,
+      data: { checkedCourses: 1, baselineInitialized: true, newFiles: 0, newAnnouncements: 0, alertsSent: 0 }
+    });
+    expect(webhookFetchMock).not.toHaveBeenCalled();
+
+    // Second run detects 1 new file and 1 new announcement and alerts Discord
+    run = 2;
+    const second = await fetch(`${baseUrl}/api/updates/check`, { method: "POST" });
+    expect(second.status).toBe(200);
+    expect(await second.json()).toMatchObject({
+      ok: true,
+      data: { checkedCourses: 1, baselineInitialized: false, newFiles: 1, newAnnouncements: 1, alertsSent: 2 }
+    });
+    expect(webhookFetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String(webhookFetchMock.mock.calls[0]?.[1]?.body)) as {
+      embeds: Array<{ title: string; color: number }>;
+    };
+    expect(body.embeds).toHaveLength(2);
+    expect(body.embeds.some((e) => e.color === 0x57f287 && e.title.includes("1 new SPeCTRUM file"))).toBe(true);
+    expect(body.embeds.some((e) => e.color === 0x5865f2 && e.title.includes("1 new SPeCTRUM announcement"))).toBe(true);
   });
 });
