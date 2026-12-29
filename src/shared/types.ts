@@ -103,16 +103,3 @@ export interface TasksResponse {
   tasks: UpcomingTask[];
   fetchedAt: string;
 }
-
-export type DayOfWeek = "Mon" | "Tue" | "Wed" | "Thu" | "Fri";
-
-export interface TimetableSlot {
-  id: string;
-  day: DayOfWeek;
-  startTime: string;
-  endTime: string;
-  courseName: string;
-  location?: string;
-  courseUrl?: string;
-  source?: "synced" | "manual";
-}

@@ -5,7 +5,6 @@ import type {
   CourseEntry,
   NotifyCheckResponse,
   SessionStatus,
-  TimetableSlot,
   UpcomingTask,
   WebhookStatus
 } from "../shared/types";
@@ -17,18 +16,15 @@ import {
   getCourses,
   getSession,
   getTasks,
-  getTimetable,
   getWebhook,
   login,
   logout,
   runNotifyCheck,
   saveCourses,
   saveSession,
-  saveTimetable,
   saveWebhook,
   submitAttendance,
   syncCourses,
-  syncTimetable,
   testWebhook
 } from "./api";
 import { AttendanceList } from "./components/AttendanceList";
@@ -38,12 +34,11 @@ import { BrandMark, IconAlert } from "./components/Icons";
 import { LandingPage } from "./components/LandingPage";
 import { SessionBar } from "./components/SessionBar";
 import { TasksPanel } from "./components/TasksPanel";
-import { TimetablePanel } from "./components/TimetablePanel";
 import { WebhookPanel } from "./components/WebhookPanel";
 import styles from "./styles.module.css";
 
 type ViewMode = "overview" | "dashboard";
-type DashboardTab = "attendance" | "tasks" | "timetable" | "courses";
+type DashboardTab = "attendance" | "tasks" | "courses";
 
 function readViewFromHash(): ViewMode {
   return window.location.hash === "#dashboard" ? "dashboard" : "overview";
@@ -74,11 +69,6 @@ export function App() {
   const [tasksLoaded, setTasksLoaded] = useState(false);
   const [tasksBusy, setTasksBusy] = useState(false);
   const [tasksError, setTasksError] = useState<string | null>(null);
-
-  const [timetable, setTimetable] = useState<TimetableSlot[]>([]);
-  const [timetableBusy, setTimetableBusy] = useState(false);
-  const [timetableError, setTimetableError] = useState<string | null>(null);
-  const timetableSyncedOnce = useRef(false);
 
   const [webhook, setWebhook] = useState<WebhookStatus>({
     configured: false,
@@ -139,11 +129,10 @@ export function App() {
   }, [view]);
 
   const loadProtectedState = useCallback(async () => {
-    const [sessRes, coursesRes, webhookRes, timetableRes] = await Promise.all([
+    const [sessRes, coursesRes, webhookRes] = await Promise.all([
       getSession(false),
       getCourses(),
-      getWebhook(),
-      getTimetable()
+      getWebhook()
     ]);
     if (sessRes.ok) {
       setSession(sessRes.data);
@@ -157,8 +146,6 @@ export function App() {
     else setCoursesError(coursesRes.error.message);
     if (webhookRes.ok) setWebhook(webhookRes.data);
     else setWebhookError(webhookRes.error.message);
-    if (timetableRes.ok) setTimetable(timetableRes.data);
-    else setTimetableError(timetableRes.error.message);
   }, []);
 
   useEffect(() => {
@@ -389,42 +376,6 @@ export function App() {
     setTasksFetchedAt(res.data.fetchedAt);
   }, [markSessionExpired]);
 
-  async function handleSaveTimetable(nextSlots: TimetableSlot[]): Promise<boolean> {
-    setTimetableBusy(true);
-    setTimetableError(null);
-    const res = await saveTimetable(nextSlots);
-    setTimetableBusy(false);
-    if (!res.ok) {
-      if (res.error.code === "UNAUTHORIZED") {
-        setAuth({ authRequired: true, authenticated: false });
-      } else {
-        setTimetableError(res.error.message);
-      }
-      return false;
-    }
-    setTimetable(res.data);
-    return true;
-  }
-
-  const handleSyncTimetable = useCallback(async () => {
-    timetableSyncedOnce.current = true;
-    setTimetableBusy(true);
-    setTimetableError(null);
-    const res = await syncTimetable();
-    setTimetableBusy(false);
-    if (!res.ok) {
-      if (res.error.code === "UNAUTHORIZED") {
-        setAuth({ authRequired: true, authenticated: false });
-      } else if (res.error.code === "SESSION_EXPIRED" || res.error.code === "SESSION_MISSING") {
-        markSessionExpired(res.error.message);
-      } else {
-        setTimetableError(res.error.message);
-      }
-      return;
-    }
-    setTimetable(res.data);
-  }, [markSessionExpired]);
-
   async function handleSubmitAttendance(
     submitUrl: string,
     statusId: string,
@@ -452,19 +403,6 @@ export function App() {
       void handleRefreshTasks();
     }
   }, [view, activeTab, sessionReady, tasksLoaded, tasksBusy, handleRefreshTasks]);
-
-  useEffect(() => {
-    if (
-      view === "dashboard" &&
-      activeTab === "timetable" &&
-      sessionReady &&
-      timetable.length === 0 &&
-      !timetableSyncedOnce.current &&
-      !timetableBusy
-    ) {
-      void handleSyncTimetable();
-    }
-  }, [view, activeTab, sessionReady, timetable.length, timetableBusy, handleSyncTimetable]);
 
   const navChipLabel = locked
     ? "LOCKED"
@@ -621,16 +559,6 @@ export function App() {
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={activeTab === "timetable"}
-                  onClick={() => setActiveTab("timetable")}
-                  className={`${styles.tabButton} ${activeTab === "timetable" ? styles.tabButtonActive : ""}`}
-                >
-                  <span>Timetable</span>
-                  {timetable.length > 0 && <span className={styles.tabCount}>{timetable.length}</span>}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
                   aria-selected={activeTab === "courses"}
                   onClick={() => setActiveTab("courses")}
                   className={`${styles.tabButton} ${activeTab === "courses" ? styles.tabButtonActive : ""}`}
@@ -732,16 +660,6 @@ export function App() {
                 sessionReady={sessionReady}
                 error={tasksError}
                 onRefresh={handleRefreshTasks}
-              />
-            ) : activeTab === "timetable" ? (
-              <TimetablePanel
-                slots={timetable}
-                courses={courses}
-                busy={timetableBusy}
-                sessionReady={sessionReady}
-                error={timetableError}
-                onSync={handleSyncTimetable}
-                onSaveSlots={handleSaveTimetable}
               />
             ) : (
               <CoursesHub

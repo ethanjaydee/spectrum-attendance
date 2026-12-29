@@ -9,7 +9,6 @@ import type {
   SubmitAttendanceResponse,
   SyncCoursesResponse,
   TasksResponse,
-  TimetableSlot,
   WebhookStatus
 } from "../shared/types";
 
@@ -117,21 +116,4 @@ export function submitAttendance(
 
 export function getTasks(): Promise<ApiResponse<TasksResponse>> {
   return request<TasksResponse>("/api/tasks");
-}
-
-export function getTimetable(): Promise<ApiResponse<TimetableSlot[]>> {
-  return request<TimetableSlot[]>("/api/timetable");
-}
-
-export function saveTimetable(slots: TimetableSlot[]): Promise<ApiResponse<TimetableSlot[]>> {
-  return request<TimetableSlot[]>("/api/timetable", {
-    method: "PUT",
-    body: JSON.stringify({ slots })
-  });
-}
-
-export function syncTimetable(): Promise<ApiResponse<TimetableSlot[]>> {
-  return request<TimetableSlot[]>("/api/timetable/sync", {
-    method: "POST"
-  });
 }
