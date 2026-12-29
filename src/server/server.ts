@@ -17,6 +17,9 @@ import type {
   MayaTimetableSlot,
   NotifyCheckResponse,
   OpenSession,
+  RemoteLoginPollResponse,
+  RemoteLoginStartResponse,
+  RemoteLoginStatus,
   SessionStatus,
   SubmitAttendanceRequest,
   SubmitAttendanceResponse,
@@ -48,6 +51,7 @@ import {
   validateSpectrumUrl,
   type SpectrumClient
 } from "./spectrumClient.js";
+import { createSteelClient, type SteelClient } from "./steel.js";
 import { createStore } from "./store.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -438,6 +442,7 @@ async function serveStatic(
 export interface ServerOptions {
   dataDir?: string;
   spectrumClient?: SpectrumClient;
+  steelClient?: SteelClient;
   clientDistDir?: string;
   webhookFetch?: typeof fetch;
 }
@@ -752,6 +757,7 @@ export async function runScheduledNotificationCheck(options: ServerOptions = {})
 
 export function createRequestHandler(options: ServerOptions = {}) {
   const { store, spectrum, webhookFetch, scanOpenAttendance, runNotificationCheck } = createNotificationRunner(options);
+  const steel = options.steelClient ?? createSteelClient();
   const clientDistDir = options.clientDistDir ?? path.resolve(process.cwd(), "dist/client");
 
   return async (req: http.IncomingMessage, res: http.ServerResponse) => {
@@ -911,6 +917,78 @@ export function createRequestHandler(options: ServerOptions = {}) {
       if (pathname === "/api/session" && method === "DELETE") {
         await store.deleteSession();
         sendOk<SessionStatus>(res, { configured: false, valid: false, checkedAt: null });
+        return;
+      }
+
+      if (pathname === "/api/remote-login/status" && method === "GET") {
+        const available = Boolean(process.env.STEEL_API_KEY?.trim());
+        sendOk<RemoteLoginStatus>(res, { available });
+        return;
+      }
+
+      if (pathname === "/api/remote-login/start" && method === "POST") {
+        const apiKey = process.env.STEEL_API_KEY?.trim() ?? "";
+        if (!apiKey) {
+          throw new AppError(
+            "VALIDATION_ERROR",
+            "Remote sign-in is not configured (missing STEEL_API_KEY)",
+            503
+          );
+        }
+        const started = await steel.startSession(apiKey, "https://spectrum.um.edu.my/my/");
+        sendOk<RemoteLoginStartResponse>(res, started);
+        return;
+      }
+
+      if (pathname === "/api/remote-login/poll" && method === "POST") {
+        const apiKey = process.env.STEEL_API_KEY?.trim() ?? "";
+        if (!apiKey) {
+          throw new AppError(
+            "VALIDATION_ERROR",
+            "Remote sign-in is not configured (missing STEEL_API_KEY)",
+            503
+          );
+        }
+        const body = (await readJsonBody(req)) as { sessionId?: unknown };
+        const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+        const { active, moodleSession } = await steel.readSpectrumCookie(apiKey, sessionId);
+        if (!active) {
+          sendOk<RemoteLoginPollResponse>(res, { status: "expired" });
+          return;
+        }
+        if (moodleSession) {
+          try {
+            await spectrum.verifySession(moodleSession);
+            const checkedAt = await store.writeSession(moodleSession);
+            const state = await store.readNotifyState();
+            state.expiryAlertedAt = null;
+            await store.writeNotifyState(state);
+            await steel.releaseSession(apiKey, sessionId).catch(() => undefined);
+            sendOk<RemoteLoginPollResponse>(res, {
+              status: "connected",
+              session: { configured: true, valid: true, checkedAt }
+            });
+            return;
+          } catch (err) {
+            if (err instanceof AppError && err.code === "SESSION_EXPIRED") {
+              sendOk<RemoteLoginPollResponse>(res, { status: "pending" });
+              return;
+            }
+            throw err;
+          }
+        }
+        sendOk<RemoteLoginPollResponse>(res, { status: "pending" });
+        return;
+      }
+
+      if (pathname === "/api/remote-login/cancel" && method === "POST") {
+        const apiKey = process.env.STEEL_API_KEY?.trim() ?? "";
+        const body = (await readJsonBody(req)) as { sessionId?: unknown };
+        const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+        if (apiKey && sessionId) {
+          await steel.releaseSession(apiKey, sessionId).catch(() => undefined);
+        }
+        sendOk<{ released: true }>(res, { released: true });
         return;
       }
 

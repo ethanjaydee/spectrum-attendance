@@ -1,0 +1,267 @@
+import { AppError } from "./parser.js";
+
+const STEEL_API_ORIGIN = "https://api.steel.dev";
+const SESSION_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+const HTTP_TIMEOUT_MS = 10_000;
+const CDP_TIMEOUT_MS = 10_000;
+const REMOTE_SESSION_TIMEOUT_MS = 300_000;
+
+export function validateSteelSessionId(raw: unknown): string {
+  const id = typeof raw === "string" ? raw.trim() : "";
+  if (!SESSION_ID_RE.test(id)) {
+    throw new AppError("VALIDATION_ERROR", "Invalid remote login sessionId", 400);
+  }
+  return id;
+}
+
+function appendApiKey(wsUrl: string, apiKey: string): string {
+  const parsed = new URL(wsUrl);
+  parsed.searchParams.set("apiKey", apiKey);
+  return parsed.toString();
+}
+
+type CdpSend = (
+  method: string,
+  params?: Record<string, unknown>,
+  sessionId?: string
+) => Promise<Record<string, unknown>>;
+
+async function runCdpCommands<T>(
+  wsUrl: string,
+  WebSocketImpl: typeof WebSocket,
+  fn: (send: CdpSend) => Promise<T>
+): Promise<T> {
+  const ws = new WebSocketImpl(wsUrl);
+  let nextId = 1;
+  const pending = new Map<
+    number,
+    { resolve: (value: Record<string, unknown>) => void; reject: (err: Error) => void }
+  >();
+
+  const rejectAll = (err: Error) => {
+    for (const entry of pending.values()) {
+      entry.reject(err);
+    }
+    pending.clear();
+  };
+
+  ws.addEventListener("message", (event) => {
+    try {
+      const text = typeof event.data === "string" ? event.data : String(event.data);
+      const msg = JSON.parse(text) as {
+        id?: number;
+        result?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (typeof msg.id !== "number") return;
+      const entry = pending.get(msg.id);
+      if (!entry) return;
+      pending.delete(msg.id);
+      if (msg.error) {
+        entry.reject(new Error(msg.error.message || "CDP command failed"));
+      } else {
+        entry.resolve(msg.result ?? {});
+      }
+    } catch {
+      // ignore non-JSON or malformed CDP frames
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error("Timed out connecting to remote browser"));
+    }, CDP_TIMEOUT_MS);
+
+    ws.addEventListener(
+      "open",
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true }
+    );
+    ws.addEventListener(
+      "error",
+      () => {
+        clearTimeout(timer);
+        reject(new Error("Failed to connect to remote browser WebSocket"));
+      },
+      { once: true }
+    );
+  });
+
+  const send: CdpSend = (method, params, sessionId) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`CDP command timed out: ${method}`));
+      }, CDP_TIMEOUT_MS);
+      pending.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+      const payload: Record<string, unknown> = { id, method };
+      if (params) payload.params = params;
+      if (sessionId) payload.sessionId = sessionId;
+      ws.send(JSON.stringify(payload));
+    });
+
+  try {
+    return await fn(send);
+  } finally {
+    rejectAll(new Error("Remote browser WebSocket closed"));
+    try {
+      ws.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+interface SteelSessionPayload {
+  id?: string;
+  status?: string;
+  debugUrl?: string;
+  websocketUrl?: string;
+}
+
+export function createSteelClient(deps: { fetchImpl?: typeof fetch; WebSocketImpl?: typeof WebSocket } = {}) {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const WebSocketImpl = deps.WebSocketImpl ?? WebSocket;
+
+  return {
+    async startSession(
+      apiKey: string,
+      initialUrl: string
+    ): Promise<{ sessionId: string; liveViewUrl: string }> {
+      let res: Response;
+      try {
+        res = await fetchImpl(`${STEEL_API_ORIGIN}/v1/sessions`, {
+          method: "POST",
+          headers: {
+            "Steel-Api-Key": apiKey,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({ timeout: REMOTE_SESSION_TIMEOUT_MS }),
+          signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Network error";
+        throw new AppError("UPSTREAM_ERROR", `Steel session creation failed: ${msg}`, 502);
+      }
+
+      if (!res.ok) {
+        throw new AppError("UPSTREAM_ERROR", `Steel returned HTTP ${res.status}`, 502);
+      }
+
+      const data = (await res.json()) as SteelSessionPayload;
+      const sessionId = validateSteelSessionId(data.id);
+      if (
+        typeof data.debugUrl !== "string" ||
+        !data.debugUrl.startsWith("https://") ||
+        typeof data.websocketUrl !== "string" ||
+        !data.websocketUrl
+      ) {
+        throw new AppError("UPSTREAM_ERROR", "Steel response missing live view or WebSocket URL", 502);
+      }
+
+      try {
+        await runCdpCommands(appendApiKey(data.websocketUrl, apiKey), WebSocketImpl, async (send) => {
+          const targetsRes = await send("Target.getTargets");
+          const targetInfos = Array.isArray(targetsRes.targetInfos)
+            ? (targetsRes.targetInfos as Array<{ targetId?: string; type?: string }>)
+            : [];
+          const pageTarget = targetInfos.find((t) => t.type === "page" && t.targetId);
+          if (!pageTarget?.targetId) return;
+          const attached = await send("Target.attachToTarget", {
+            targetId: pageTarget.targetId,
+            flatten: true
+          });
+          const targetSessionId = typeof attached.sessionId === "string" ? attached.sessionId : undefined;
+          if (!targetSessionId) return;
+          await send("Page.navigate", { url: initialUrl }, targetSessionId);
+        });
+      } catch {
+        // Non-fatal: still return the live browser session so the user can navigate inside it
+      }
+
+      return { sessionId, liveViewUrl: data.debugUrl };
+    },
+
+    async readSpectrumCookie(
+      apiKey: string,
+      rawSessionId: string
+    ): Promise<{ active: boolean; moodleSession: string | null }> {
+      const sessionId = validateSteelSessionId(rawSessionId);
+      let res: Response;
+      try {
+        res = await fetchImpl(`${STEEL_API_ORIGIN}/v1/sessions/${sessionId}`, {
+          method: "GET",
+          headers: { "Steel-Api-Key": apiKey },
+          signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Network error";
+        throw new AppError("UPSTREAM_ERROR", `Steel session lookup failed: ${msg}`, 502);
+      }
+
+      if (res.status === 404) {
+        return { active: false, moodleSession: null };
+      }
+      if (!res.ok) {
+        throw new AppError("UPSTREAM_ERROR", `Steel returned HTTP ${res.status}`, 502);
+      }
+
+      const data = (await res.json()) as SteelSessionPayload;
+      if (data.status === "released" || data.status === "failed" || !data.websocketUrl) {
+        return { active: false, moodleSession: null };
+      }
+
+      const cookiesRes = await runCdpCommands(
+        appendApiKey(data.websocketUrl, apiKey),
+        WebSocketImpl,
+        (send) => send("Storage.getCookies")
+      );
+      const cookies = Array.isArray(cookiesRes.cookies)
+        ? (cookiesRes.cookies as Array<{ name?: string; value?: string; domain?: string }>)
+        : [];
+      const match = cookies.find(
+        (c) =>
+          c.name === "MoodleSession" &&
+          typeof c.domain === "string" &&
+          c.domain.includes("spectrum.um.edu.my") &&
+          typeof c.value === "string" &&
+          c.value.length > 0
+      );
+
+      return { active: true, moodleSession: match?.value ?? null };
+    },
+
+    async releaseSession(apiKey: string, rawSessionId: string): Promise<void> {
+      const sessionId = validateSteelSessionId(rawSessionId);
+      try {
+        const res = await fetchImpl(`${STEEL_API_ORIGIN}/v1/sessions/${sessionId}/release`, {
+          method: "POST",
+          headers: { "Steel-Api-Key": apiKey },
+          signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
+        });
+        if (!res.ok && res.status !== 404) {
+          throw new AppError("UPSTREAM_ERROR", `Steel release returned HTTP ${res.status}`, 502);
+        }
+      } catch (err) {
+        if (err instanceof AppError) throw err;
+        const msg = err instanceof Error ? err.message : "Network error";
+        throw new AppError("UPSTREAM_ERROR", `Steel release failed: ${msg}`, 502);
+      }
+    }
+  };
+}
+
+export type SteelClient = ReturnType<typeof createSteelClient>;

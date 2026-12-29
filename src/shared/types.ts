@@ -146,3 +146,17 @@ export interface MayaTimetable {
   slots: MayaTimetableSlot[];
   syncedAt: string | null;
 }
+
+export interface RemoteLoginStatus {
+  available: boolean;
+}
+
+export interface RemoteLoginStartResponse {
+  sessionId: string;
+  liveViewUrl: string;
+}
+
+export interface RemoteLoginPollResponse {
+  status: "pending" | "connected" | "expired";
+  session?: SessionStatus;
+}

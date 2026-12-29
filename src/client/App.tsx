@@ -7,11 +7,13 @@ import type {
   MayaTimetable,
   MayaTimetableSlot,
   NotifyCheckResponse,
+  RemoteLoginStartResponse,
   SessionStatus,
   UpcomingTask,
   WebhookStatus
 } from "../shared/types";
 import {
+  cancelRemoteLogin,
   clearMaya,
   clearSession,
   clearWebhook,
@@ -20,11 +22,13 @@ import {
   getAutoAttend,
   getCourses,
   getMaya,
+  getRemoteLoginStatus,
   getSession,
   getTasks,
   getWebhook,
   login,
   logout,
+  pollRemoteLogin,
   runAutoAttend,
   runNotifyCheck,
   saveAutoAttend,
@@ -32,6 +36,7 @@ import {
   saveMaya,
   saveSession,
   saveWebhook,
+  startRemoteLogin,
   submitAttendance,
   syncCourses,
   testWebhook
@@ -60,6 +65,9 @@ export function App() {
   const [activeTab, setActiveTab] = useState<DashboardTab>("attendance");
   const shellRef = useRef<HTMLDivElement | null>(null);
   const [waitingForLogin, setWaitingForLogin] = useState(false);
+  const [remoteLoginAvailable, setRemoteLoginAvailable] = useState(false);
+  const [remoteSession, setRemoteSession] = useState<RemoteLoginStartResponse | null>(null);
+  const [remoteBusy, setRemoteBusy] = useState(false);
   const [auth, setAuth] = useState<AuthStatus>({ authRequired: false, authenticated: true });
   const [authLoaded, setAuthLoaded] = useState(false);
   const [secretInput, setSecretInput] = useState("");
@@ -158,12 +166,13 @@ export function App() {
   }, [view]);
 
   const loadProtectedState = useCallback(async () => {
-    const [sessRes, coursesRes, webhookRes, autoRes, mayaRes] = await Promise.all([
+    const [sessRes, coursesRes, webhookRes, autoRes, mayaRes, remoteRes] = await Promise.all([
       getSession(false),
       getCourses(),
       getWebhook(),
       getAutoAttend(),
-      getMaya()
+      getMaya(),
+      getRemoteLoginStatus()
     ]);
     if (sessRes.ok) {
       setSession(sessRes.data);
@@ -181,6 +190,7 @@ export function App() {
     else setAutoAttendError(autoRes.error.message);
     if (mayaRes.ok) setMaya(mayaRes.data);
     else setMayaError(mayaRes.error.message);
+    if (remoteRes.ok) setRemoteLoginAvailable(remoteRes.data.available);
     setSessionLoaded(true);
   }, []);
 
@@ -305,6 +315,27 @@ export function App() {
   function handleStartLogin(): void {
     setSessionError(null);
     setWaitingForLogin(true);
+  }
+
+  async function handleStartRemoteLogin(): Promise<void> {
+    setRemoteBusy(true);
+    setSessionError(null);
+    const res = await startRemoteLogin();
+    setRemoteBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") setAuth({ authRequired: true, authenticated: false });
+      setSessionError(res.error.message);
+      return;
+    }
+    setRemoteSession(res.data);
+  }
+
+  async function handleCancelRemoteLogin(): Promise<void> {
+    const current = remoteSession;
+    setRemoteSession(null);
+    if (current) {
+      await cancelRemoteLogin(current.sessionId);
+    }
   }
 
   async function handleClearSession(): Promise<void> {
@@ -628,6 +659,36 @@ export function App() {
     };
   }, [waitingForLogin, sessionReady, session.configured]);
 
+  useEffect(() => {
+    if (!remoteSession) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        const res = await pollRemoteLogin(remoteSession.sessionId);
+        if (cancelled) return;
+        if (!res.ok) {
+          if (res.error.code === "UNAUTHORIZED") {
+            setAuth({ authRequired: true, authenticated: false });
+            setRemoteSession(null);
+          }
+          return;
+        }
+        if (res.data.status === "connected" && res.data.session) {
+          setRemoteSession(null);
+          setSession(res.data.session);
+          setSessionError(null);
+        } else if (res.data.status === "expired") {
+          setRemoteSession(null);
+          setSessionError("Remote browser session timed out. Click Sign in to try again.");
+        }
+      })();
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [remoteSession]);
+
   const navChipLabel = locked
     ? "LOCKED"
     : !session.configured
@@ -766,18 +827,31 @@ export function App() {
                 {session.configured && !session.valid ? "Reconnect SPeCTRUM" : "Sign in to SPeCTRUM"}
               </h1>
               <p className={styles.helperText}>
-                Sign in to SPeCTRUM in your browser to connect your session. With the companion extension installed, it syncs automatically when you return to this tab.
+                {remoteLoginAvailable
+                  ? "Sign in with Microsoft 365 & MFA inside the built-in browser window — no extension or popup blockers."
+                  : "Sign in to SPeCTRUM in your browser to connect your session. With the companion extension installed, it syncs automatically when you return to this tab."}
               </p>
               <div className={styles.connectActions}>
-                <a
-                  href="https://spectrum.um.edu.my/my/"
-                  target="_blank"
-                  rel="noreferrer"
-                  onClick={handleStartLogin}
-                  className={styles.buttonPrimary}
-                >
-                  {waitingForLogin ? "Waiting for sign-in..." : "Sign in to SPeCTRUM"}
-                </a>
+                {remoteLoginAvailable ? (
+                  <button
+                    type="button"
+                    disabled={remoteBusy || Boolean(remoteSession)}
+                    onClick={() => void handleStartRemoteLogin()}
+                    className={styles.buttonPrimary}
+                  >
+                    {remoteBusy ? "Starting browser..." : "Sign in to SPeCTRUM"}
+                  </button>
+                ) : (
+                  <a
+                    href="https://spectrum.um.edu.my/my/"
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={handleStartLogin}
+                    className={styles.buttonPrimary}
+                  >
+                    {waitingForLogin ? "Waiting for sign-in..." : "Sign in to SPeCTRUM"}
+                  </a>
+                )}
                 <button
                   type="button"
                   disabled={sessionBusy}
@@ -787,7 +861,7 @@ export function App() {
                   {sessionBusy ? "Checking" : "Check connection"}
                 </button>
               </div>
-              {waitingForLogin && (
+              {waitingForLogin && !remoteLoginAvailable && (
                 <p role="status" className={styles.metaText}>
                   Sign in to SPeCTRUM in the new tab, then return here — this page unlocks automatically once synced.
                 </p>
@@ -1000,6 +1074,36 @@ export function App() {
           </div>
         )}
       </main>
+
+      {remoteSession && (
+        <div className={styles.remoteModalBackdrop} role="dialog" aria-modal="true" aria-labelledby="remote-login-title">
+          <div className={styles.remoteModal}>
+            <div className={styles.remoteModalHeader}>
+              <div>
+                <h2 id="remote-login-title" className={styles.panelTitle}>
+                  Sign in to SPeCTRUM
+                </h2>
+                <p className={styles.metaText}>
+                  Sign in with Microsoft 365 &amp; MFA — this window closes automatically once connected.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCancelRemoteLogin()}
+                className={styles.buttonSecondary}
+              >
+                Cancel
+              </button>
+            </div>
+            <iframe
+              src={remoteSession.liveViewUrl}
+              title="SPeCTRUM Remote Sign-In"
+              allow="clipboard-read; clipboard-write"
+              className={styles.remoteIframe}
+            />
+          </div>
+        </div>
+      )}
 
       <footer className={styles.footer}>
         <span>SPeCTRUM Attendance</span>

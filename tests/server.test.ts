@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, runScheduledNotificationCheck } from "../src/server/server.js";
 import { createSpectrumClient } from "../src/server/spectrumClient.js";
+import type { SteelClient } from "../src/server/steel.js";
 import { createStore } from "../src/server/store.js";
 
 const fixturesDir = path.resolve(process.cwd(), "tests/fixtures");
@@ -18,17 +19,33 @@ describe("local proxy server", () => {
   let baseUrl: string;
   let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
   let webhookFetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
+  let steelMock: {
+    startSession: ReturnType<typeof vi.fn<SteelClient["startSession"]>>;
+    readSpectrumCookie: ReturnType<typeof vi.fn<SteelClient["readSpectrumCookie"]>>;
+    releaseSession: ReturnType<typeof vi.fn<SteelClient["releaseSession"]>>;
+  };
 
   beforeEach(async () => {
     delete process.env.VERCEL;
     delete process.env.APP_ACCESS_SECRET;
     delete process.env.CRON_SECRET;
     delete process.env.APP_ORIGIN;
+    delete process.env.STEEL_API_KEY;
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "spectrum-test-"));
     fetchMock = vi.fn<typeof fetch>();
     webhookFetchMock = vi.fn<typeof fetch>();
+    steelMock = {
+      startSession: vi.fn<SteelClient["startSession"]>(),
+      readSpectrumCookie: vi.fn<SteelClient["readSpectrumCookie"]>(),
+      releaseSession: vi.fn<SteelClient["releaseSession"]>().mockResolvedValue(undefined)
+    };
     const client = createSpectrumClient(fetchMock);
-    server = createServer({ dataDir: tmpDir, spectrumClient: client, webhookFetch: webhookFetchMock });
+    server = createServer({
+      dataDir: tmpDir,
+      spectrumClient: client,
+      steelClient: steelMock,
+      webhookFetch: webhookFetchMock
+    });
     await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", () => resolve()));
     const addr = server.address() as AddressInfo;
     baseUrl = `http://127.0.0.1:${addr.port}`;
@@ -39,6 +56,7 @@ describe("local proxy server", () => {
     delete process.env.APP_ACCESS_SECRET;
     delete process.env.CRON_SECRET;
     delete process.env.APP_ORIGIN;
+    delete process.env.STEEL_API_KEY;
     if (server) {
       await new Promise<void>((resolve) => server!.close(() => resolve()));
       server = null;
@@ -962,5 +980,74 @@ describe("local proxy server", () => {
     expect(keptUrls).toContain("https://spectrum.um.edu.my/mod/attendance/view.php?id=111");
     expect(keptUrls).toContain("https://spectrum.um.edu.my/mod/attendance/view.php?id=333");
     expect(filteredUrls).toContain("https://spectrum.um.edu.my/mod/attendance/view.php?id=222");
+  });
+
+  it("handles Steel remote-login status, start, poll (pending -> connected), and cancel", async () => {
+    const offStatus = await fetch(`${baseUrl}/api/remote-login/status`);
+    expect(offStatus.status).toBe(200);
+    expect(await offStatus.json()).toMatchObject({ ok: true, data: { available: false } });
+
+    const missingKey = await fetch(`${baseUrl}/api/remote-login/start`, { method: "POST" });
+    expect(missingKey.status).toBe(503);
+
+    process.env.STEEL_API_KEY = "steel-test-key";
+    const onStatus = await fetch(`${baseUrl}/api/remote-login/status`);
+    expect(await onStatus.json()).toMatchObject({ ok: true, data: { available: true } });
+
+    steelMock.startSession.mockResolvedValueOnce({
+      sessionId: "sess_12345678",
+      liveViewUrl: "https://api.steel.dev/v1/sessions/sess_12345678/player"
+    });
+    const started = await fetch(`${baseUrl}/api/remote-login/start`, { method: "POST" });
+    expect(started.status).toBe(200);
+    expect(await started.json()).toMatchObject({
+      ok: true,
+      data: {
+        sessionId: "sess_12345678",
+        liveViewUrl: "https://api.steel.dev/v1/sessions/sess_12345678/player"
+      }
+    });
+
+    // Pre-login unauthenticated cookie -> stays pending
+    steelMock.readSpectrumCookie.mockResolvedValueOnce({ active: true, moodleSession: "pre-login-cookie" });
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, { status: 303, headers: { location: "https://spectrum.um.edu.my/login/index.php" } })
+    );
+    const pending = await fetch(`${baseUrl}/api/remote-login/poll`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "sess_12345678" })
+    });
+    expect(pending.status).toBe(200);
+    expect(await pending.json()).toMatchObject({ ok: true, data: { status: "pending" } });
+    expect(steelMock.releaseSession).not.toHaveBeenCalled();
+
+    // Post-login valid cookie -> saves session and releases remote browser
+    const dashHtml = await readFixture("dashboard.html");
+    steelMock.readSpectrumCookie.mockResolvedValueOnce({ active: true, moodleSession: "valid-remote-cookie" });
+    fetchMock.mockResolvedValueOnce(new Response(dashHtml, { status: 200 }));
+    const connected = await fetch(`${baseUrl}/api/remote-login/poll`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "sess_12345678" })
+    });
+    expect(connected.status).toBe(200);
+    expect(await connected.json()).toMatchObject({
+      ok: true,
+      data: { status: "connected", session: { configured: true, valid: true } }
+    });
+    expect(steelMock.releaseSession).toHaveBeenCalledWith("steel-test-key", "sess_12345678");
+    const store = createStore(tmpDir);
+    expect(await store.readSession()).toBe("valid-remote-cookie");
+
+    // Cancel releases session cleanly
+    const cancel = await fetch(`${baseUrl}/api/remote-login/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "sess_12345678" })
+    });
+    expect(cancel.status).toBe(200);
+    expect(await cancel.json()).toMatchObject({ ok: true, data: { released: true } });
+    expect(steelMock.releaseSession).toHaveBeenCalledTimes(2);
   });
 });

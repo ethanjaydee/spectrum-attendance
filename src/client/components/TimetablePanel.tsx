@@ -4,6 +4,7 @@ import { IconAlert, IconPlus, IconTrash } from "./Icons";
 import styles from "../styles.module.css";
 
 const DAYS: DayOfWeek[] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const WEEKDAYS: DayOfWeek[] = ["Mon", "Tue", "Wed", "Thu", "Fri"];
 
 function getTodayShort(): DayOfWeek {
   const idx = new Date().getDay(); // 0 = Sun, 1 = Mon...
@@ -31,7 +32,9 @@ export function TimetablePanel({
   const [startTime, setStartTime] = useState("08:00");
   const [endTime, setEndTime] = useState("10:00");
   const [activityType, setActivityType] = useState("");
+  const [showWeekend, setShowWeekend] = useState(false);
 
+  const visibleDays = showWeekend ? DAYS : WEEKDAYS;
   const today = getTodayShort();
   const byDay = new Map<DayOfWeek, MayaTimetableSlot[]>();
   for (const d of DAYS) byDay.set(d, []);
@@ -83,17 +86,29 @@ export function TimetablePanel({
               : "Sync from MAYA via the browser extension or add classes manually to filter SPeCTRUM courses by OCC."}
           </p>
         </div>
-        {timetable.slots.length > 0 && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void onClear()}
-            className={styles.buttonSmall}
-          >
-            <IconTrash size={16} />
-            <span>Clear MAYA</span>
-          </button>
-        )}
+        <div className={styles.buttonGroup}>
+          {timetable.slots.length > 0 && (
+            <button
+              type="button"
+              aria-pressed={showWeekend}
+              onClick={() => setShowWeekend((prev) => !prev)}
+              className={styles.buttonSmall}
+            >
+              {showWeekend ? "Hide Sat–Sun" : "Show Sat–Sun"}
+            </button>
+          )}
+          {timetable.slots.length > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onClear()}
+              className={styles.buttonSmall}
+            >
+              <IconTrash size={16} />
+              <span>Clear MAYA</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {error && (
@@ -111,8 +126,11 @@ export function TimetablePanel({
           </p>
         </div>
       ) : (
-        <div className={styles.timetableGrid} aria-label="Weekly schedule">
-          {DAYS.map((d) => {
+        <div
+          className={`${styles.timetableGrid} ${showWeekend ? "" : styles.timetableGridWeekdays}`}
+          aria-label="Weekly schedule"
+        >
+          {visibleDays.map((d) => {
             const slots = byDay.get(d) ?? [];
             const isToday = d === today;
             return (

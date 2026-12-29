@@ -7,6 +7,9 @@ import type {
   MayaTimetable,
   MayaTimetableSlot,
   NotifyCheckResponse,
+  RemoteLoginPollResponse,
+  RemoteLoginStartResponse,
+  RemoteLoginStatus,
   SessionStatus,
   SubmitAttendanceRequest,
   SubmitAttendanceResponse,
@@ -149,4 +152,26 @@ export function saveMaya(slots: MayaTimetableSlot[]): Promise<ApiResponse<MayaTi
 
 export function clearMaya(): Promise<ApiResponse<MayaTimetable>> {
   return request<MayaTimetable>("/api/maya", { method: "DELETE" });
+}
+
+export function getRemoteLoginStatus(): Promise<ApiResponse<RemoteLoginStatus>> {
+  return request<RemoteLoginStatus>("/api/remote-login/status");
+}
+
+export function startRemoteLogin(): Promise<ApiResponse<RemoteLoginStartResponse>> {
+  return request<RemoteLoginStartResponse>("/api/remote-login/start", { method: "POST" });
+}
+
+export function pollRemoteLogin(sessionId: string): Promise<ApiResponse<RemoteLoginPollResponse>> {
+  return request<RemoteLoginPollResponse>("/api/remote-login/poll", {
+    method: "POST",
+    body: JSON.stringify({ sessionId })
+  });
+}
+
+export function cancelRemoteLogin(sessionId: string): Promise<ApiResponse<{ released: true }>> {
+  return request<{ released: true }>("/api/remote-login/cancel", {
+    method: "POST",
+    body: JSON.stringify({ sessionId })
+  });
 }
