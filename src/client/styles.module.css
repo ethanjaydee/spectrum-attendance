@@ -1989,3 +1989,78 @@ span.statusChip:active {
   border: none;
   background: var(--bg);
 }
+
+/* Course updates grouped accordion */
+.updateGroups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.updateGroup {
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.updateGroupSummary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  background: var(--bg);
+  cursor: pointer;
+  user-select: none;
+  min-width: 0;
+  transition: background-color 140ms var(--ease);
+}
+
+.updateGroupSummary::-webkit-details-marker {
+  display: none;
+}
+
+.updateGroupSummary:hover {
+  background: var(--raised);
+}
+
+.updateGroupSummary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.updateGroupTitle {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.updateGroupMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.updateGroupChevron {
+  color: var(--text-muted);
+  transition: transform 160ms var(--ease);
+}
+
+.updateGroup[open] .updateGroupChevron {
+  transform: rotate(180deg);
+}
+
+.updateGroupList {
+  list-style: none;
+  margin: 0;
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--hairline);
+}

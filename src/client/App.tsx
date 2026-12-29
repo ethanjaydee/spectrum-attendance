@@ -609,11 +609,11 @@ export function App() {
     setTasksFetchedAt(res.data.fetchedAt);
   }, [markSessionExpired]);
 
-  async function handleCheckUpdates(): Promise<void> {
+  async function handleCheckUpdates(reset = false): Promise<void> {
     setUpdatesBusy(true);
     setUpdatesError(null);
     setUpdatesNotice(null);
-    const res = await checkUpdates();
+    const res = await checkUpdates(reset);
     setUpdatesBusy(false);
     if (!res.ok) {
       if (res.error.code === "UNAUTHORIZED") {
@@ -1131,7 +1131,8 @@ export function App() {
                 courseCount={courses.length}
                 error={updatesError}
                 notice={updatesNotice}
-                onCheck={handleCheckUpdates}
+                onCheck={() => handleCheckUpdates(false)}
+                onRescan={() => handleCheckUpdates(true)}
               />
             ) : activeTab === "tasks" ? (
               <TasksPanel

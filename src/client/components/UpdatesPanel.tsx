@@ -14,9 +14,19 @@ interface UpdatesPanelProps {
   error: string | null;
   notice: string | null;
   onCheck: () => Promise<void>;
+  onRescan?: () => Promise<void>;
 }
 
 type UpdateFilter = "all" | "file" | "announcement";
+
+function baseCourseName(name: string): string {
+  return (name.split(" / ")[0] ?? name).trim();
+}
+
+function subSourceName(name: string): string | null {
+  const idx = name.indexOf(" / ");
+  return idx >= 0 ? name.slice(idx + 3).trim() || null : null;
+}
 
 export function UpdatesPanel({
   updates,
@@ -27,11 +37,21 @@ export function UpdatesPanel({
   courseCount,
   error,
   notice,
-  onCheck
+  onCheck,
+  onRescan
 }: UpdatesPanelProps) {
   const [filter, setFilter] = useState<UpdateFilter>("all");
 
   const filtered = updates.filter((item) => filter === "all" || item.type === filter);
+
+  const groupedMap = new Map<string, CourseUpdateItem[]>();
+  for (const item of filtered) {
+    const key = baseCourseName(item.courseName);
+    const list = groupedMap.get(key) ?? [];
+    list.push(item);
+    groupedMap.set(key, list);
+  }
+  const groups = [...groupedMap.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 
   return (
     <section className={styles.panel} aria-labelledby="updates-heading">
@@ -46,15 +66,28 @@ export function UpdatesPanel({
               : "Tracks new lecture slides, PDFs, folders, assignments, and lecturer announcements with Discord alerts."}
           </p>
         </div>
-        <button
-          type="button"
-          disabled={busy || !sessionReady || courseCount === 0}
-          onClick={() => void onCheck()}
-          className={styles.buttonPrimary}
-        >
-          <IconRefresh size={16} className={busy ? styles.spinIcon : undefined} />
-          <span>{busy ? "Checking" : "Check updates now"}</span>
-        </button>
+        <div className={styles.buttonGroup}>
+          {baselineComplete && onRescan && (
+            <button
+              type="button"
+              disabled={busy || !sessionReady || courseCount === 0}
+              onClick={() => void onRescan()}
+              className={styles.buttonSecondary}
+              title="Rebuild the grouped feed across all courses without sending Discord alerts"
+            >
+              Rescan all
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={busy || !sessionReady || courseCount === 0}
+            onClick={() => void onCheck()}
+            className={styles.buttonPrimary}
+          >
+            <IconRefresh size={16} className={busy ? styles.spinIcon : undefined} />
+            <span>{busy ? "Checking" : "Check updates now"}</span>
+          </button>
+        </div>
       </div>
 
       <div className={styles.buttonGroup} role="group" aria-label="Filter updates">
@@ -99,7 +132,7 @@ export function UpdatesPanel({
         </p>
       )}
 
-      {filtered.length === 0 ? (
+      {groups.length === 0 ? (
         <div className={styles.emptyState}>
           <p className={styles.emptyTitle}>
             {baselineComplete ? "No updates matching this filter" : "No baseline captured yet"}
@@ -111,41 +144,91 @@ export function UpdatesPanel({
           </p>
         </div>
       ) : (
-        <ul className={styles.taskList}>
-          {filtered.map((item) => (
-            <li key={`${item.id}-${item.detectedAt}`} className={styles.taskRow}>
-              <div className={styles.taskMain}>
-                <div className={styles.taskTitleRow}>
-                  <span
-                    className={`${styles.quietTag} ${
-                      item.type === "announcement" ? styles.tagAccent : ""
-                    }`}
-                  >
-                    {item.type === "file" ? "File" : "Announcement"}
+        <div className={styles.updateGroups}>
+          {groups.map(([courseTitle, items]) => {
+            const fileCount = items.filter((i) => i.type === "file").length;
+            const annCount = items.filter((i) => i.type === "announcement").length;
+            return (
+              <details
+                key={courseTitle}
+                open={groups.length === 1}
+                className={styles.updateGroup}
+              >
+                <summary className={styles.updateGroupSummary}>
+                  <span className={styles.updateGroupTitle}>{courseTitle}</span>
+                  <span className={styles.updateGroupMeta}>
+                    {fileCount > 0 && (
+                      <span className={styles.quietTag}>
+                        {fileCount} {fileCount === 1 ? "file" : "files"}
+                      </span>
+                    )}
+                    {annCount > 0 && (
+                      <span className={`${styles.quietTag} ${styles.tagAccent}`}>
+                        {annCount} {annCount === 1 ? "notice" : "notices"}
+                      </span>
+                    )}
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.75"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                      className={styles.updateGroupChevron}
+                    >
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
                   </span>
-                  <span className={styles.taskName}>{item.title}</span>
-                </div>
-                <div className={styles.taskMeta}>
-                  <span>{item.courseName}</span>
-                  <span>·</span>
-                  <span>{new Date(item.detectedAt).toLocaleString()}</span>
-                </div>
-                {item.description && <p className={styles.metaText}>{item.description}</p>}
-              </div>
-              <div className={styles.taskActions}>
-                <a
-                  href={item.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className={styles.buttonSecondary}
-                >
-                  <span>Open</span>
-                  <IconExternalLink size={14} />
-                </a>
-              </div>
-            </li>
-          ))}
-        </ul>
+                </summary>
+                <ul className={styles.updateGroupList}>
+                  {items.map((item) => {
+                    const sub = subSourceName(item.courseName);
+                    return (
+                      <li key={`${item.id}-${item.detectedAt}`} className={styles.taskRow}>
+                        <div className={styles.taskMain}>
+                          <div className={styles.taskTitleRow}>
+                            <span
+                              className={`${styles.quietTag} ${
+                                item.type === "announcement" ? styles.tagAccent : ""
+                              }`}
+                            >
+                              {item.type === "file" ? "File" : "Announcement"}
+                            </span>
+                            <span className={styles.taskName}>{item.title}</span>
+                          </div>
+                          <div className={styles.taskMeta}>
+                            {sub && (
+                              <>
+                                <span>{sub}</span>
+                                <span>·</span>
+                              </>
+                            )}
+                            <span>{new Date(item.detectedAt).toLocaleString()}</span>
+                          </div>
+                          {item.description && <p className={styles.metaText}>{item.description}</p>}
+                        </div>
+                        <div className={styles.taskActions}>
+                          <a
+                            href={item.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className={styles.buttonSecondary}
+                          >
+                            <span>Open</span>
+                            <IconExternalLink size={14} />
+                          </a>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </details>
+            );
+          })}
+        </div>
       )}
     </section>
   );

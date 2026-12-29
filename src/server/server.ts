@@ -45,6 +45,7 @@ import {
   extractCourseCode,
   extractOccTokens,
   filterCoursesByOccMap,
+  filterTasksByOccMap,
   normalizeOcc,
   parseAttendanceSchedule,
   parseAttendanceTable,
@@ -863,7 +864,7 @@ function createNotificationRunner(options: ServerOptions = {}) {
     };
   }
 
-  async function runCourseUpdatesCheck(): Promise<CourseUpdatesCheckResponse> {
+  async function runCourseUpdatesCheck(opts?: { reset?: boolean }): Promise<CourseUpdatesCheckResponse> {
     const checkedAt = new Date().toISOString();
     let token = await store.readSession();
     if (!token) {
@@ -993,9 +994,21 @@ function createNotificationRunner(options: ServerOptions = {}) {
       foundItems.push(item);
     }
 
-    if (!state.baselineComplete) {
-      const nextSeen = [...new Set([...state.seenIds, ...foundItems.map((i) => i.id)])];
-      const recentUpdates = foundItems.slice(0, 15);
+    if (opts?.reset || !state.baselineComplete) {
+      const nextSeen = opts?.reset
+        ? [...new Set(foundItems.map((i) => i.id))]
+        : [...new Set([...state.seenIds, ...foundItems.map((i) => i.id)])];
+      const perCourseTypeCount = new Map<string, number>();
+      const recentUpdates: CourseUpdateItem[] = [];
+      for (const item of foundItems) {
+        const courseKey = (item.courseName.split(" / ")[0] ?? item.courseName).trim();
+        const key = `${courseKey}|${item.type}`;
+        const used = perCourseTypeCount.get(key) ?? 0;
+        if (used >= 5) continue;
+        perCourseTypeCount.set(key, used + 1);
+        recentUpdates.push(item);
+        if (recentUpdates.length >= 100) break;
+      }
       await store.writeUpdatesState({
         baselineComplete: true,
         seenIds: nextSeen,
@@ -1030,7 +1043,7 @@ function createNotificationRunner(options: ServerOptions = {}) {
       }
     }
 
-    const updatedRecent = [...newItems, ...state.recentUpdates].slice(0, 50);
+    const updatedRecent = [...newItems, ...state.recentUpdates].slice(0, 100);
     await store.writeUpdatesState({
       baselineComplete: true,
       seenIds: [...state.seenIds, ...newItems.map((i) => i.id)],
@@ -1698,8 +1711,61 @@ export function createRequestHandler(options: ServerOptions = {}) {
           throw new AppError("PARSE_ERROR", "Could not read SPeCTRUM session key for timeline", 502);
         }
         const ajaxJson = await spectrum.fetchUpcomingTasksAjax(token, sesskey);
+        const rawTasks = parseUpcomingTasks(ajaxJson);
+
+        const occByCourse = new Map<string, Set<string>>();
+        const addOccs = (code: string | null, occs: string[]) => {
+          if (!code || occs.length === 0) return;
+          let set = occByCourse.get(code);
+          if (!set) {
+            set = new Set<string>();
+            occByCourse.set(code, set);
+          }
+          for (const occ of occs) {
+            const norm = normalizeOcc(occ);
+            if (norm && norm !== "ALL") set.add(norm);
+          }
+        };
+
+        const [maya, savedCourses, auth] = await Promise.all([
+          store.readMaya(),
+          store.readCourses(),
+          store.readSessionAuth()
+        ]);
+        for (const slot of maya.slots) {
+          addOccs(slot.courseCode.trim().toUpperCase(), [slot.occ]);
+        }
+        for (const c of savedCourses) {
+          addOccs(extractCourseCode(c.courseName), extractOccTokens(c.courseName));
+        }
+
+        if (auth?.mobileToken && typeof auth.userId === "number") {
+          const missingCourseIds = new Map<number, string>();
+          for (const t of rawTasks) {
+            if (!t.courseUrl) continue;
+            const code = extractCourseCode(t.courseName) ?? extractCourseCode(t.name);
+            if (!code || (occByCourse.get(code)?.size ?? 0) > 0) continue;
+            try {
+              const cid = Number(new URL(t.courseUrl).searchParams.get("id"));
+              if (Number.isInteger(cid) && cid > 0) missingCourseIds.set(cid, code);
+            } catch {
+              // ignore invalid courseUrl
+            }
+          }
+          if (missingCourseIds.size > 0) {
+            const groupsByCourse = await spectrum.fetchUserCourseGroups(
+              auth.mobileToken,
+              auth.userId,
+              [...missingCourseIds.keys()]
+            );
+            for (const [cid, groupNames] of groupsByCourse.entries()) {
+              addOccs(missingCourseIds.get(cid) ?? null, extractOccsFromGroupNames(groupNames));
+            }
+          }
+        }
+
         sendOk<TasksResponse>(res, {
-          tasks: parseUpcomingTasks(ajaxJson),
+          tasks: filterTasksByOccMap(rawTasks, occByCourse),
           fetchedAt: new Date().toISOString()
         });
         return;
@@ -1716,7 +1782,8 @@ export function createRequestHandler(options: ServerOptions = {}) {
       }
 
       if (pathname === "/api/updates/check" && method === "POST") {
-        const summary = await runCourseUpdatesCheck();
+        const body = (await readJsonBody(req).catch(() => ({}))) as { reset?: unknown };
+        const summary = await runCourseUpdatesCheck({ reset: body?.reset === true });
         sendOk<CourseUpdatesCheckResponse>(res, summary);
         return;
       }

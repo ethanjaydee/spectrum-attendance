@@ -165,8 +165,11 @@ export function getUpdates(): Promise<ApiResponse<CourseUpdatesResponse>> {
   return request<CourseUpdatesResponse>("/api/updates");
 }
 
-export function checkUpdates(): Promise<ApiResponse<CourseUpdatesCheckResponse>> {
-  return request<CourseUpdatesCheckResponse>("/api/updates/check", { method: "POST" });
+export function checkUpdates(reset = false): Promise<ApiResponse<CourseUpdatesCheckResponse>> {
+  return request<CourseUpdatesCheckResponse>("/api/updates/check", {
+    method: "POST",
+    body: JSON.stringify({ reset })
+  });
 }
 
 export function getRemoteLoginStatus(): Promise<ApiResponse<RemoteLoginStatus>> {

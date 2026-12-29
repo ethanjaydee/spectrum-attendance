@@ -9,6 +9,7 @@ import {
   extractOccTokens,
   extractSesskey,
   filterCoursesByMaya,
+  filterTasksByOccMap,
   parseAttendanceSchedule,
   parseAttendanceTable,
   parseCourseAttendanceLinks,
@@ -427,5 +428,21 @@ describe("parser", () => {
     expect(forum.topics).toEqual([
       { title: "Midterm Date", url: "https://spectrum.um.edu.my/mod/forum/discuss.php?d=555" }
     ]);
+  });
+
+  it("filters upcoming homework tasks by OCC while keeping course-wide assignments", () => {
+    const occMap = new Map<string, Set<string>>([
+      ["WIX1002", new Set(["4"])],
+      ["GUL1001", new Set(["6"])]
+    ]);
+    const tasks = [
+      { id: "1", name: "Final Project Submission", courseName: "WIX1002 FUNDAMENTALS", activityName: "assign", dueAt: "2026-12-30T10:00:00Z", overdue: false, url: "https://spectrum.um.edu.my/mod/assign/view.php?id=1" },
+      { id: "2", name: "Lab 5 (OCC 4 & 5)", courseName: "WIX1002 FUNDAMENTALS", activityName: "assign", dueAt: "2026-12-30T10:00:00Z", overdue: false, url: "https://spectrum.um.edu.my/mod/assign/view.php?id=2" },
+      { id: "3", name: "Lab 5 OCC 7", courseName: "WIX1002 FUNDAMENTALS", activityName: "assign", dueAt: "2026-12-30T10:00:00Z", overdue: false, url: "https://spectrum.um.edu.my/mod/assign/view.php?id=3" },
+      { id: "4", name: "Reflection Group 48", courseName: "GUL1001 EMBRACE@UMLEADER", activityName: "assign", dueAt: "2026-12-30T10:00:00Z", overdue: false, url: "https://spectrum.um.edu.my/mod/assign/view.php?id=4" },
+      { id: "5", name: "Reflection OCC/Group 6", courseName: "GUL1001 EMBRACE@UMLEADER", activityName: "assign", dueAt: "2026-12-30T10:00:00Z", overdue: false, url: "https://spectrum.um.edu.my/mod/assign/view.php?id=5" }
+    ];
+    const filtered = filterTasksByOccMap(tasks, occMap);
+    expect(filtered.map((t) => t.id)).toEqual(["1", "2", "5"]);
   });
 });

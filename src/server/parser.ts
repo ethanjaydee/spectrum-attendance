@@ -507,6 +507,24 @@ export function filterCoursesByOccMap(
   return { kept, filteredOut };
 }
 
+export function filterTasksByOccMap(
+  tasks: UpcomingTask[],
+  occByCourse: Map<string, Set<string>>
+): UpcomingTask[] {
+  if (occByCourse.size === 0) {
+    return tasks;
+  }
+  return tasks.filter((task) => {
+    const occTokens = extractOccTokens(task.name);
+    if (occTokens.length === 0) return true;
+    const code = extractCourseCode(task.courseName) ?? extractCourseCode(task.name);
+    if (!code) return true;
+    const allowedOccs = occByCourse.get(code);
+    if (!allowedOccs || allowedOccs.size === 0) return true;
+    return occTokens.some((token) => allowedOccs.has(token));
+  });
+}
+
 export function filterCoursesByMaya(
   syncedCourses: CourseEntry[],
   slots: MayaTimetableSlot[]

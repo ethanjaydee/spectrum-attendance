@@ -1410,4 +1410,63 @@ describe("local proxy server", () => {
     expect(body.embeds.some((e) => e.color === 0x57f287 && e.title.includes("1 new SPeCTRUM file"))).toBe(true);
     expect(body.embeds.some((e) => e.color === 0x5865f2 && e.title.includes("1 new SPeCTRUM announcement"))).toBe(true);
   });
+
+  it("filters out other-OCC assignments in GET /api/tasks using known OCCs", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+    await store.writeMaya({
+      slots: [
+        { id: "s1", courseCode: "WIX1002", occ: "4", day: "Tue", startTime: "08:00", endTime: "11:00" }
+      ],
+      syncedAt: new Date().toISOString()
+    });
+
+    const dashHtml = await readFixture("dashboard.html");
+    const dueTs = Math.floor(Date.now() / 1000) + 86400;
+    fetchMock
+      .mockResolvedValueOnce(new Response(dashHtml, { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              error: false,
+              data: {
+                events: [
+                  {
+                    id: 1,
+                    name: "Lab 5 OCC 4",
+                    modulename: "assign",
+                    timesort: dueTs,
+                    url: "https://spectrum.um.edu.my/mod/assign/view.php?id=1",
+                    course: { id: 151, fullname: "WIX1002 FUNDAMENTALS" }
+                  },
+                  {
+                    id: 2,
+                    name: "Lab 5 OCC 7",
+                    modulename: "assign",
+                    timesort: dueTs,
+                    url: "https://spectrum.um.edu.my/mod/assign/view.php?id=2",
+                    course: { id: 151, fullname: "WIX1002 FUNDAMENTALS" }
+                  },
+                  {
+                    id: 3,
+                    name: "Final Project",
+                    modulename: "assign",
+                    timesort: dueTs,
+                    url: "https://spectrum.um.edu.my/mod/assign/view.php?id=3",
+                    course: { id: 151, fullname: "WIX1002 FUNDAMENTALS" }
+                  }
+                ]
+              }
+            }
+          ]),
+          { status: 200 }
+        )
+      );
+
+    const res = await fetch(`${baseUrl}/api/tasks`);
+    expect(res.status).toBe(200);
+    const payload = (await res.json()) as { ok: true; data: { tasks: Array<{ id: string }> } };
+    expect(payload.data.tasks.map((t) => t.id)).toEqual(["1", "3"]);
+  });
 });
