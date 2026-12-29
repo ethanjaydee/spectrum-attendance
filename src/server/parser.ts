@@ -436,12 +436,13 @@ export function extractOccTokens(text: string): string[] {
   const seen = new Set<string>();
   const tokens: string[] = [];
   const regex =
-    /\b(?:occ(?:urrence)?)\s*[:#-]?\s*([0-9]+[A-Za-z]?(?:\s*(?:&|,|\/|\band\b)\s*[0-9]+[A-Za-z]?)*)/gi;
+    /\b(?:occ(?:urrence)?(?:\s*\/\s*group)?|group)\s*[:#-]?\s*([0-9]+[A-Za-z]?(?:\s*(?:&|,|\/|\band\b)\s*(?:occ\s*)?[0-9]+[A-Za-z]?)*)/gi;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(text)) !== null) {
     const group = match[1] ?? "";
     for (const part of group.split(/\s*(?:&|,|\/|\band\b)\s*/i)) {
-      const norm = normalizeOcc(part);
+      const cleaned = part.replace(/^occ\s*/i, "");
+      const norm = normalizeOcc(cleaned);
       if (norm && !seen.has(norm)) {
         seen.add(norm);
         tokens.push(norm);
@@ -449,6 +450,27 @@ export function extractOccTokens(text: string): string[] {
     }
   }
   return tokens;
+}
+
+const MINOR_WORDS = new Set(["of", "and", "in", "for", "to", "the", "at", "on"]);
+const ROMAN_NUMERALS = new Set(["I", "II", "III", "IV", "V", "VI"]);
+
+export function extractCourseTitle(courseName: string): string | undefined {
+  const beforeDash = courseName.split("—")[0] ?? courseName;
+  const stripped = beforeDash.replace(/^\s*[A-Z]{2,4}\d{4}\s*[-:]?\s*/i, "").trim();
+  if (!stripped) return undefined;
+  const isAllCaps = stripped === stripped.toUpperCase() && /[A-Z]/.test(stripped);
+  if (!isAllCaps) return stripped;
+  return stripped
+    .split(/\s+/)
+    .map((word, idx) => {
+      if (ROMAN_NUMERALS.has(word)) return word;
+      if (word.includes("@")) return word;
+      const lower = word.toLowerCase();
+      if (idx > 0 && MINOR_WORDS.has(lower)) return lower;
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
+    })
+    .join(" ");
 }
 
 export function filterCoursesByOccMap(
@@ -634,6 +656,57 @@ function extractTimeRangeFromText(text: string): { startTime: string; endTime: s
   return { startTime, endTime };
 }
 
+function timeToMinutes(hhmm: string): number {
+  const [h, m] = hhmm.split(":").map(Number);
+  return (h ?? 0) * 60 + (m ?? 0);
+}
+
+export function dedupeOverlappingSlots(
+  slots: Array<MayaTimetableSlot & { _count?: number }>
+): MayaTimetableSlot[] {
+  const byCourseDay = new Map<string, Array<MayaTimetableSlot & { _count?: number }>>();
+  for (const slot of slots) {
+    const key = `${slot.courseCode}|${slot.day}`;
+    const list = byCourseDay.get(key) ?? [];
+    list.push(slot);
+    byCourseDay.set(key, list);
+  }
+
+  const result: MayaTimetableSlot[] = [];
+  for (const group of byCourseDay.values()) {
+    const sorted = [...group].sort((a, b) => {
+      const countDiff = (b._count ?? 1) - (a._count ?? 1);
+      if (countDiff !== 0) return countDiff;
+      const durA = timeToMinutes(a.endTime) - timeToMinutes(a.startTime);
+      const durB = timeToMinutes(b.endTime) - timeToMinutes(b.startTime);
+      return durA - durB;
+    });
+
+    const kept: Array<MayaTimetableSlot & { _count?: number }> = [];
+    for (const candidate of sorted) {
+      const cs = timeToMinutes(candidate.startTime);
+      const ce = timeToMinutes(candidate.endTime);
+      const overlaps = kept.some((existing) => {
+        const es = timeToMinutes(existing.startTime);
+        const ee = timeToMinutes(existing.endTime);
+        return cs < ee && es < ce;
+      });
+      if (!overlaps) {
+        kept.push(candidate);
+      }
+    }
+
+    for (const item of kept) {
+      const { _count: _ignored, ...clean } = item;
+      result.push(clean);
+    }
+  }
+
+  const dayOrder: Record<DayOfWeek, number> = { Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 };
+  result.sort((a, b) => dayOrder[a.day] - dayOrder[b.day] || a.startTime.localeCompare(b.startTime));
+  return result;
+}
+
 export function parseAttendanceSchedule(
   html: string,
   courseName: string,
@@ -642,11 +715,11 @@ export function parseAttendanceSchedule(
   const courseCode = extractCourseCode(courseName);
   if (!courseCode) return [];
 
+  const title = extractCourseTitle(courseName);
   const occ = extractOccTokens(courseName)[0] ?? (defaultOcc ? normalizeOcc(defaultOcc) : "All");
   const defaultType = /\b(Lecture|Tutorial|Lab|Practical|Seminar)\b/i.exec(courseName)?.[1];
   const $ = cheerio.load(html);
-  const seen = new Set<string>();
-  const slots: MayaTimetableSlot[] = [];
+  const counts = new Map<string, { slot: MayaTimetableSlot; count: number }>();
 
   $("table tr").each((_, row) => {
     const rowText = $(row)
@@ -661,36 +734,59 @@ export function parseAttendanceSchedule(
     if (!day || !range) return;
 
     const id = `${courseCode}|${day}|${range.startTime}|${range.endTime}`;
-    if (seen.has(id)) return;
-    seen.add(id);
+    const existing = counts.get(id);
+    if (existing) {
+      existing.count++;
+      return;
+    }
 
     const rowType = /\b(Lecture|Tutorial|Lab|Practical|Seminar)\b/i.exec(rowText)?.[1];
-    slots.push({
-      id,
-      courseCode,
-      occ,
-      day,
-      startTime: range.startTime,
-      endTime: range.endTime,
-      activityType: rowType ?? defaultType
+    counts.set(id, {
+      count: 1,
+      slot: {
+        id,
+        courseCode,
+        ...(title ? { courseName: title } : {}),
+        occ,
+        day,
+        startTime: range.startTime,
+        endTime: range.endTime,
+        activityType: rowType ?? defaultType
+      }
     });
   });
 
-  if (slots.length === 0) {
-    const titleDay = extractDayFromText(courseName);
-    const titleRange = extractTimeRangeFromText(courseName);
-    if (titleDay && titleRange) {
-      slots.push({
+  if (counts.size > 0) {
+    const entries = [...counts.values()];
+    const maxCount = Math.max(...entries.map((e) => e.count));
+    const recurringDays = new Set(entries.filter((e) => e.count >= 2).map((e) => e.slot.day));
+    const filtered =
+      maxCount >= 2
+        ? entries.filter((e) => {
+            if (e.count >= 2) return true;
+            const dur = timeToMinutes(e.slot.endTime) - timeToMinutes(e.slot.startTime);
+            return !recurringDays.has(e.slot.day) && dur <= 240;
+          })
+        : entries;
+    return dedupeOverlappingSlots(filtered.map((e) => ({ ...e.slot, _count: e.count })));
+  }
+
+  const titleDay = extractDayFromText(courseName);
+  const titleRange = extractTimeRangeFromText(courseName);
+  if (titleDay && titleRange) {
+    return [
+      {
         id: `${courseCode}|${titleDay}|${titleRange.startTime}|${titleRange.endTime}`,
         courseCode,
+        ...(title ? { courseName: title } : {}),
         occ,
         day: titleDay,
         startTime: titleRange.startTime,
         endTime: titleRange.endTime,
         activityType: defaultType
-      });
-    }
+      }
+    ];
   }
 
-  return slots;
+  return [];
 }

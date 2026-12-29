@@ -1893,6 +1893,12 @@ span.statusChip:active {
   color: var(--text-primary);
 }
 
+.timetableSlotTitle {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  line-height: 1.3;
+}
+
 .timetableSlotDelete {
   position: absolute;
   top: 6px;

@@ -178,6 +178,9 @@ export function TimetablePanel({
                           OCC {slot.occ}
                         </span>
                       </div>
+                      {slot.courseName && (
+                        <span className={styles.timetableSlotTitle}>{slot.courseName}</span>
+                      )}
                       <span className={styles.monoMeta}>
                         {slot.startTime}–{slot.endTime}
                       </span>

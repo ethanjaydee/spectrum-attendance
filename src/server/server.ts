@@ -37,6 +37,7 @@ import {
 } from "./discord.js";
 import {
   AppError,
+  dedupeOverlappingSlots,
   extractCourseCode,
   extractOccTokens,
   filterCoursesByOccMap,
@@ -83,8 +84,7 @@ async function extractTimetableFromCourses(
   courses: CourseEntry[],
   occByCourse: Map<string, Set<string>>
 ): Promise<MayaTimetableSlot[]> {
-  const limited = courses.slice(0, 15);
-  const lists = await mapWithConcurrency(limited, UPSTREAM_CONCURRENCY, async (course) => {
+  const lists = await mapWithConcurrency(courses, UPSTREAM_CONCURRENCY, async (course) => {
     const code = extractCourseCode(course.courseName);
     const defaultOcc = code ? [...(occByCourse.get(code) ?? [])][0] : undefined;
     try {
@@ -103,7 +103,7 @@ async function extractTimetableFromCourses(
     seen.add(slot.id);
     deduped.push(slot);
   }
-  return deduped;
+  return dedupeOverlappingSlots(deduped);
 }
 
 function extractOccsFromGroupNames(names: string[]): string[] {

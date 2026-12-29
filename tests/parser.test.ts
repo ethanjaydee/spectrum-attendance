@@ -3,7 +3,9 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AppError,
+  dedupeOverlappingSlots,
   extractCourseCode,
+  extractCourseTitle,
   extractOccTokens,
   extractSesskey,
   filterCoursesByMaya,
@@ -322,5 +324,52 @@ describe("parser", () => {
     expect(fromTitleNoMeridiem).toEqual([
       expect.objectContaining({ courseCode: "WIX1002", day: "Mon", startTime: "12:00", endTime: "14:00" })
     ]);
+  });
+
+  it("extracts Group/OCC variants, formats course titles, parses Friday title, and dedupes overlaps", () => {
+    expect(extractOccTokens("OCC/Group 6 Attendance")).toEqual(["6"]);
+    expect(extractOccTokens("Attendance Group 48 - Dr. Amirah Shazana")).toEqual(["48"]);
+    expect(extractOccTokens("Attendance Tutorial (Occ 5,Occ6)")).toEqual(["5", "6"]);
+    expect(extractOccTokens("Attendance (Tutorials, OCC 4, 7, 10, 14)")).toEqual(["4", "7", "10", "14"]);
+
+    expect(extractCourseTitle("WIX1002 FUNDAMENTALS OF PROGRAMMING — Attendance OCC4")).toBe(
+      "Fundamentals of Programming"
+    );
+    expect(extractCourseTitle("WIX1001 COMPUTING MATHEMATICS I — Attendance")).toBe(
+      "Computing Mathematics I"
+    );
+
+    const gulFriday = parseAttendanceSchedule(
+      "<table></table>",
+      "GUL1001 EMBRACE@UMLEADER — OCC/Group 6 Attendance | 2026/2027 Sem 1 (Time/ Day: 8 - 10 am/ Friday, Venue: DK5)"
+    );
+    expect(gulFriday).toEqual([
+      expect.objectContaining({
+        courseCode: "GUL1001",
+        courseName: "EMBRACE@UMLEADER",
+        occ: "6",
+        day: "Fri",
+        startTime: "08:00",
+        endTime: "10:00"
+      })
+    ]);
+
+    const htmlWithOutlier = `
+      <table>
+        <tr><td>Tue 6 Jan 2026</td><td>17:00 - 19:00</td><td>Lecture</td></tr>
+        <tr><td>Tue 13 Jan 2026</td><td>17:00 - 19:00</td><td>Lecture</td></tr>
+        <tr><td>Tue 20 Jan 2026</td><td>17:00 - 22:00</td><td>Extended</td></tr>
+      </table>
+    `;
+    const recurring = parseAttendanceSchedule(htmlWithOutlier, "WIX1002 FUNDAMENTALS OF PROGRAMMING — OCC4");
+    expect(recurring).toHaveLength(1);
+    expect(recurring[0]).toMatchObject({ day: "Tue", startTime: "17:00", endTime: "19:00" });
+
+    const deduped = dedupeOverlappingSlots([
+      { id: "a", courseCode: "WIX1002", occ: "4", day: "Tue", startTime: "17:00", endTime: "22:00" },
+      { id: "b", courseCode: "WIX1002", occ: "4", day: "Tue", startTime: "17:00", endTime: "19:00" }
+    ]);
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0]).toMatchObject({ startTime: "17:00", endTime: "19:00" });
   });
 });
