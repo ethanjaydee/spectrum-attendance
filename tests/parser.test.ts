@@ -8,7 +8,8 @@ import {
   parseCourseAttendanceLinks,
   parseEnrolledCourses,
   parseSubmissionForm,
-  parseSubmissionResult
+  parseSubmissionResult,
+  parseUpcomingTasks
 } from "../src/server/parser.js";
 
 const fixturesDir = path.resolve(process.cwd(), "tests/fixtures");
@@ -135,6 +136,60 @@ describe("parser", () => {
     expect(parseSubmissionResult(readFixture("submit-error-password.html"))).toEqual({
       submitted: false,
       errorMessage: "Incorrect password. Please try again."
+    });
+  });
+
+  it("parses upcoming timeline events, sanitizes external URLs, and sorts by dueAt", () => {
+    const futureTs = Math.floor(Date.now() / 1000) + 2 * 86400;
+    const earlierTs = Math.floor(Date.now() / 1000) + 3600;
+    const ajaxJson = JSON.stringify([
+      {
+        error: false,
+        data: {
+          events: [
+            {
+              id: 2,
+              name: "Final Report",
+              modulename: "assign",
+              timesort: futureTs,
+              url: "https://evil.example/phish",
+              course: { id: 10, fullname: "WIX1001" }
+            },
+            {
+              id: 1,
+              name: "Quiz 3",
+              modulename: "quiz",
+              timesort: earlierTs,
+              action: { url: "https://spectrum.um.edu.my/mod/quiz/view.php?id=55" },
+              course: { id: 11, fullname: "WIX1002" }
+            },
+            {
+              id: 1,
+              name: "Quiz 3 duplicate",
+              modulename: "quiz",
+              timesort: earlierTs,
+              course: { id: 11, fullname: "WIX1002" }
+            }
+          ]
+        }
+      }
+    ]);
+
+    const tasks = parseUpcomingTasks(ajaxJson);
+    expect(tasks).toHaveLength(2);
+    expect(tasks[0]).toMatchObject({
+      id: "1",
+      name: "Quiz 3",
+      courseName: "WIX1002",
+      activityName: "quiz",
+      url: "https://spectrum.um.edu.my/mod/quiz/view.php?id=55"
+    });
+    expect(tasks[1]).toMatchObject({
+      id: "2",
+      name: "Final Report",
+      courseName: "WIX1001",
+      activityName: "assign",
+      url: "https://spectrum.um.edu.my/course/view.php?id=10"
     });
   });
 });

@@ -467,4 +467,113 @@ describe("local proxy server", () => {
     });
     expect(webhookFetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it("fetches upcoming tasks from SPeCTRUM timeline AJAX", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+
+    const dashHtml = await readFixture("dashboard.html");
+    const dueTs = Math.floor(Date.now() / 1000) + 86400;
+    fetchMock
+      .mockResolvedValueOnce(new Response(dashHtml, { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              error: false,
+              data: {
+                events: [
+                  {
+                    id: 99,
+                    name: "Lab 4 Submission",
+                    modulename: "assign",
+                    timesort: dueTs,
+                    url: "https://spectrum.um.edu.my/mod/assign/view.php?id=888",
+                    course: { id: 123, fullname: "WIX1003" }
+                  }
+                ]
+              }
+            }
+          ]),
+          { status: 200 }
+        )
+      );
+
+    const res = await fetch(`${baseUrl}/api/tasks`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      ok: true,
+      data: {
+        tasks: [
+          {
+            id: "99",
+            name: "Lab 4 Submission",
+            courseName: "WIX1003",
+            url: "https://spectrum.um.edu.my/mod/assign/view.php?id=888"
+          }
+        ]
+      }
+    });
+  });
+
+  it("validates and persists weekly timetable slots", async () => {
+    const emptyRes = await fetch(`${baseUrl}/api/timetable`);
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toEqual({ ok: true, data: [] });
+
+    const invalidTime = await fetch(`${baseUrl}/api/timetable`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slots: [{ day: "Mon", startTime: "12:00", endTime: "10:00", courseName: "WIX1001" }]
+      })
+    });
+    expect(invalidTime.status).toBe(400);
+
+    const invalidUrl = await fetch(`${baseUrl}/api/timetable`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slots: [
+          {
+            day: "Mon",
+            startTime: "09:00",
+            endTime: "11:00",
+            courseName: "WIX1001",
+            courseUrl: "https://evil.example/course/view.php?id=1"
+          }
+        ]
+      })
+    });
+    expect(invalidUrl.status).toBe(400);
+
+    const saveRes = await fetch(`${baseUrl}/api/timetable`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slots: [
+          {
+            id: "s1",
+            day: "Tue",
+            startTime: "10:00",
+            endTime: "12:00",
+            courseName: "WIX1001",
+            location: "DK1",
+            courseUrl: "https://spectrum.um.edu.my/course/view.php?id=10"
+          }
+        ]
+      })
+    });
+    expect(saveRes.status).toBe(200);
+    expect(await saveRes.json()).toMatchObject({
+      ok: true,
+      data: [{ id: "s1", day: "Tue", startTime: "10:00", endTime: "12:00", courseName: "WIX1001", location: "DK1" }]
+    });
+
+    const getRes = await fetch(`${baseUrl}/api/timetable`);
+    expect(await getRes.json()).toMatchObject({
+      ok: true,
+      data: [{ id: "s1", courseName: "WIX1001" }]
+    });
+  });
 });

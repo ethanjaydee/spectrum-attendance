@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { CourseEntry } from "../shared/types.js";
+import type { CourseEntry, TimetableSlot } from "../shared/types.js";
 
 interface SessionFile {
   version: 1;
@@ -12,6 +12,11 @@ interface SessionFile {
 interface CoursesFile {
   version: 1;
   courses: CourseEntry[];
+}
+
+interface TimetableFile {
+  version: 1;
+  slots: TimetableSlot[];
 }
 
 interface WebhookFile {
@@ -129,6 +134,7 @@ export function createStore(overrideDir?: string) {
   const dataDir = resolveDataDir(overrideDir);
   const sessionPath = path.join(dataDir, "session.json");
   const coursesPath = path.join(dataDir, "courses.json");
+  const timetablePath = path.join(dataDir, "timetable.json");
   const webhookPath = path.join(dataDir, "webhook.json");
   const notifyPath = path.join(dataDir, "notifications.json");
 
@@ -205,6 +211,33 @@ export function createStore(overrideDir?: string) {
         return;
       }
       await writeJsonAtomic(coursesPath, payload);
+    },
+
+    async readTimetable(): Promise<TimetableSlot[]> {
+      if (useRedis && upstashUrl && upstashToken) {
+        const value = await redisCommand(upstashUrl, upstashToken, ["GET", "spectrum:timetable"]);
+        if (typeof value !== "string" || !value) return [];
+        const parsed = JSON.parse(value) as Partial<TimetableFile>;
+        return parsed.version === 1 && Array.isArray(parsed.slots) ? parsed.slots : [];
+      }
+      try {
+        const raw = await fs.readFile(timetablePath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<TimetableFile>;
+        if (parsed.version !== 1 || !Array.isArray(parsed.slots)) return [];
+        return parsed.slots;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+        throw new Error("Failed to read stored timetable file");
+      }
+    },
+
+    async writeTimetable(slots: TimetableSlot[]): Promise<void> {
+      const payload: TimetableFile = { version: 1, slots };
+      if (useRedis && upstashUrl && upstashToken) {
+        await redisCommand(upstashUrl, upstashToken, ["SET", "spectrum:timetable", JSON.stringify(payload)]);
+        return;
+      }
+      await writeJsonAtomic(timetablePath, payload);
     },
 
     async readWebhookUrl(): Promise<string | null> {

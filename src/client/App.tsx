@@ -5,6 +5,8 @@ import type {
   CourseEntry,
   NotifyCheckResponse,
   SessionStatus,
+  TimetableSlot,
+  UpcomingTask,
   WebhookStatus
 } from "../shared/types";
 import {
@@ -14,26 +16,33 @@ import {
   getAuthStatus,
   getCourses,
   getSession,
+  getTasks,
+  getTimetable,
   getWebhook,
   login,
   logout,
   runNotifyCheck,
   saveCourses,
   saveSession,
+  saveTimetable,
   saveWebhook,
   submitAttendance,
   syncCourses,
   testWebhook
 } from "./api";
 import { AttendanceList } from "./components/AttendanceList";
+import { CoursesHub } from "./components/CoursesHub";
 import { CourseSyncPanel } from "./components/CourseSyncPanel";
 import { BrandMark, IconAlert } from "./components/Icons";
 import { LandingPage } from "./components/LandingPage";
 import { SessionBar } from "./components/SessionBar";
+import { TasksPanel } from "./components/TasksPanel";
+import { TimetablePanel } from "./components/TimetablePanel";
 import { WebhookPanel } from "./components/WebhookPanel";
 import styles from "./styles.module.css";
 
 type ViewMode = "overview" | "dashboard";
+type DashboardTab = "attendance" | "tasks" | "timetable" | "courses";
 
 function readViewFromHash(): ViewMode {
   return window.location.hash === "#dashboard" ? "dashboard" : "overview";
@@ -41,6 +50,7 @@ function readViewFromHash(): ViewMode {
 
 export function App() {
   const [view, setView] = useState<ViewMode>(() => readViewFromHash());
+  const [activeTab, setActiveTab] = useState<DashboardTab>("attendance");
   const shellRef = useRef<HTMLDivElement | null>(null);
   const [auth, setAuth] = useState<AuthStatus>({ authRequired: false, authenticated: true });
   const [authLoaded, setAuthLoaded] = useState(false);
@@ -57,6 +67,16 @@ export function App() {
   const [syncWarnings, setSyncWarnings] = useState<string[]>([]);
   const [results, setResults] = useState<CourseAttendanceResult[]>([]);
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
+
+  const [tasks, setTasks] = useState<UpcomingTask[]>([]);
+  const [tasksFetchedAt, setTasksFetchedAt] = useState<string | null>(null);
+  const [tasksLoaded, setTasksLoaded] = useState(false);
+  const [tasksBusy, setTasksBusy] = useState(false);
+  const [tasksError, setTasksError] = useState<string | null>(null);
+
+  const [timetable, setTimetable] = useState<TimetableSlot[]>([]);
+  const [timetableBusy, setTimetableBusy] = useState(false);
+  const [timetableError, setTimetableError] = useState<string | null>(null);
 
   const [webhook, setWebhook] = useState<WebhookStatus>({
     configured: false,
@@ -117,10 +137,11 @@ export function App() {
   }, [view]);
 
   const loadProtectedState = useCallback(async () => {
-    const [sessRes, coursesRes, webhookRes] = await Promise.all([
+    const [sessRes, coursesRes, webhookRes, timetableRes] = await Promise.all([
       getSession(false),
       getCourses(),
-      getWebhook()
+      getWebhook(),
+      getTimetable()
     ]);
     if (sessRes.ok) {
       setSession(sessRes.data);
@@ -134,6 +155,8 @@ export function App() {
     else setCoursesError(coursesRes.error.message);
     if (webhookRes.ok) setWebhook(webhookRes.data);
     else setWebhookError(webhookRes.error.message);
+    if (timetableRes.ok) setTimetable(timetableRes.data);
+    else setTimetableError(timetableRes.error.message);
   }, []);
 
   useEffect(() => {
@@ -344,6 +367,43 @@ export function App() {
     setLastCheckedAt(res.data.checkedAt);
   }
 
+  const handleRefreshTasks = useCallback(async () => {
+    setTasksBusy(true);
+    setTasksError(null);
+    const res = await getTasks();
+    setTasksBusy(false);
+    setTasksLoaded(true);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") {
+        setAuth({ authRequired: true, authenticated: false });
+      } else if (res.error.code === "SESSION_EXPIRED" || res.error.code === "SESSION_MISSING") {
+        markSessionExpired(res.error.message);
+      } else {
+        setTasksError(res.error.message);
+      }
+      return;
+    }
+    setTasks(res.data.tasks);
+    setTasksFetchedAt(res.data.fetchedAt);
+  }, [markSessionExpired]);
+
+  async function handleSaveTimetable(nextSlots: TimetableSlot[]): Promise<boolean> {
+    setTimetableBusy(true);
+    setTimetableError(null);
+    const res = await saveTimetable(nextSlots);
+    setTimetableBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") {
+        setAuth({ authRequired: true, authenticated: false });
+      } else {
+        setTimetableError(res.error.message);
+      }
+      return false;
+    }
+    setTimetable(res.data);
+    return true;
+  }
+
   async function handleSubmitAttendance(
     submitUrl: string,
     statusId: string,
@@ -364,6 +424,13 @@ export function App() {
   const locked = auth.authRequired && !auth.authenticated;
   const sessionReady = !locked && session.configured && session.valid;
   const openSessionCount = results.reduce((sum, item) => sum + item.openSessions.length, 0);
+  const uniqueCourseCount = new Set(courses.map((c) => c.courseUrl ?? c.courseName.toLowerCase())).size;
+
+  useEffect(() => {
+    if (view === "dashboard" && activeTab === "tasks" && sessionReady && !tasksLoaded && !tasksBusy) {
+      void handleRefreshTasks();
+    }
+  }, [view, activeTab, sessionReady, tasksLoaded, tasksBusy, handleRefreshTasks]);
 
   const navChipLabel = locked
     ? "LOCKED"
@@ -494,8 +561,50 @@ export function App() {
           </div>
         ) : (
           <div className={styles.dashboard}>
-            <div className={styles.dashboardHeader}>
-              <h1 className={styles.pageTitle}>Attendance desk</h1>
+            <div className={`${styles.dashboardHeader} ${styles.dashboardHeaderRow}`}>
+              <h1 className={styles.pageTitle}>Study desk</h1>
+              <div className={styles.tabBar} role="tablist" aria-label="Dashboard sections">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "attendance"}
+                  onClick={() => setActiveTab("attendance")}
+                  className={`${styles.tabButton} ${activeTab === "attendance" ? styles.tabButtonActive : ""}`}
+                >
+                  <span>Attendance</span>
+                  {results.length > 0 && <span className={styles.tabCount}>{openSessionCount}</span>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "tasks"}
+                  onClick={() => setActiveTab("tasks")}
+                  className={`${styles.tabButton} ${activeTab === "tasks" ? styles.tabButtonActive : ""}`}
+                >
+                  <span>Homework</span>
+                  {tasksLoaded && <span className={styles.tabCount}>{tasks.length}</span>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "timetable"}
+                  onClick={() => setActiveTab("timetable")}
+                  className={`${styles.tabButton} ${activeTab === "timetable" ? styles.tabButtonActive : ""}`}
+                >
+                  <span>Timetable</span>
+                  {timetable.length > 0 && <span className={styles.tabCount}>{timetable.length}</span>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "courses"}
+                  onClick={() => setActiveTab("courses")}
+                  className={`${styles.tabButton} ${activeTab === "courses" ? styles.tabButtonActive : ""}`}
+                >
+                  <span>Courses</span>
+                  <span className={styles.tabCount}>{uniqueCourseCount}</span>
+                </button>
+              </div>
             </div>
 
             <div className={`${styles.summaryRow} ${styles.grid12}`} aria-label="Attendance summary">
@@ -532,54 +641,81 @@ export function App() {
               </div>
             </div>
 
-            <div className={`${styles.workspaceGrid} ${styles.grid12} ${sessionReady ? styles.mobilePrimaryFirst : ""}`}>
-              <aside className={`${styles.sideRail} ${styles.colSpan4}`}>
-                <SessionBar
-                  status={session}
-                  needsAttention={!sessionReady && Boolean(sessionError)}
-                  busy={sessionBusy}
-                  error={sessionError}
-                  onSave={handleSaveSession}
-                  onVerify={handleVerifySession}
-                  onClear={handleClearSession}
-                />
+            {activeTab === "attendance" ? (
+              <div className={`${styles.workspaceGrid} ${styles.grid12} ${sessionReady ? styles.mobilePrimaryFirst : ""}`}>
+                <aside className={`${styles.sideRail} ${styles.colSpan4}`}>
+                  <SessionBar
+                    status={session}
+                    needsAttention={!sessionReady && Boolean(sessionError)}
+                    busy={sessionBusy}
+                    error={sessionError}
+                    onSave={handleSaveSession}
+                    onVerify={handleVerifySession}
+                    onClear={handleClearSession}
+                  />
 
-                <CourseSyncPanel
-                  courses={courses}
-                  warnings={syncWarnings}
-                  busy={coursesBusy}
-                  sessionReady={sessionReady}
-                  error={coursesError}
-                  onSync={handleSyncCourses}
-                  onSaveCourses={handleSaveCourses}
-                />
+                  <CourseSyncPanel
+                    courses={courses}
+                    warnings={syncWarnings}
+                    busy={coursesBusy}
+                    sessionReady={sessionReady}
+                    error={coursesError}
+                    onSync={handleSyncCourses}
+                    onSaveCourses={handleSaveCourses}
+                  />
 
-                <WebhookPanel
-                  status={webhook}
-                  busy={webhookBusy}
-                  error={webhookError}
-                  notice={webhookNotice}
-                  lastSummary={notifySummary}
-                  onSave={handleSaveWebhook}
-                  onTest={handleTestWebhook}
-                  onClear={handleClearWebhook}
-                  onCheckNotify={handleCheckAndNotify}
-                />
-              </aside>
+                  <WebhookPanel
+                    status={webhook}
+                    busy={webhookBusy}
+                    error={webhookError}
+                    notice={webhookNotice}
+                    lastSummary={notifySummary}
+                    onSave={handleSaveWebhook}
+                    onTest={handleTestWebhook}
+                    onClear={handleClearWebhook}
+                    onCheckNotify={handleCheckAndNotify}
+                  />
+                </aside>
 
-              <div className={`${styles.primaryColumn} ${styles.colSpan8}`}>
-                <AttendanceList
-                  courses={courses}
-                  results={results}
-                  lastCheckedAt={lastCheckedAt}
-                  busy={attendanceBusy}
-                  sessionReady={sessionReady}
-                  error={attendanceError}
-                  onRefresh={handleRefreshAttendance}
-                  onSubmit={handleSubmitAttendance}
-                />
+                <div className={`${styles.primaryColumn} ${styles.colSpan8}`}>
+                  <AttendanceList
+                    courses={courses}
+                    results={results}
+                    lastCheckedAt={lastCheckedAt}
+                    busy={attendanceBusy}
+                    sessionReady={sessionReady}
+                    error={attendanceError}
+                    onRefresh={handleRefreshAttendance}
+                    onSubmit={handleSubmitAttendance}
+                  />
+                </div>
               </div>
-            </div>
+            ) : activeTab === "tasks" ? (
+              <TasksPanel
+                tasks={tasks}
+                fetchedAt={tasksFetchedAt}
+                busy={tasksBusy}
+                sessionReady={sessionReady}
+                error={tasksError}
+                onRefresh={handleRefreshTasks}
+              />
+            ) : activeTab === "timetable" ? (
+              <TimetablePanel
+                slots={timetable}
+                courses={courses}
+                busy={timetableBusy}
+                error={timetableError}
+                onSaveSlots={handleSaveTimetable}
+              />
+            ) : (
+              <CoursesHub
+                courses={courses}
+                results={results}
+                tasks={tasks}
+                tasksLoaded={tasksLoaded}
+                onViewAttendance={() => setActiveTab("attendance")}
+              />
+            )}
           </div>
         )}
       </main>

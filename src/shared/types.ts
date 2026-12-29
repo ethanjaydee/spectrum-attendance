@@ -87,3 +87,31 @@ export interface NotifyCheckResponse {
   warnings: string[];
   checkedAt: string;
 }
+
+export interface UpcomingTask {
+  id: string;
+  name: string;
+  courseName: string;
+  courseUrl?: string;
+  activityName: string;
+  dueAt: string;
+  overdue: boolean;
+  url: string;
+}
+
+export interface TasksResponse {
+  tasks: UpcomingTask[];
+  fetchedAt: string;
+}
+
+export type DayOfWeek = "Mon" | "Tue" | "Wed" | "Thu" | "Fri";
+
+export interface TimetableSlot {
+  id: string;
+  day: DayOfWeek;
+  startTime: string;
+  endTime: string;
+  courseName: string;
+  location?: string;
+  courseUrl?: string;
+}

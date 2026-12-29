@@ -1,6 +1,6 @@
 // shortcut: provisional Moodle 4.x mod_attendance selectors, update after live spectrum.um.edu.my HTML capture
 import * as cheerio from "cheerio";
-import type { ApiErrorCode, AttendanceStatusOption, CourseEntry } from "../shared/types.js";
+import type { ApiErrorCode, AttendanceStatusOption, CourseEntry, UpcomingTask } from "../shared/types.js";
 
 export const SPECTRUM_ORIGIN = "https://spectrum.um.edu.my";
 
@@ -330,4 +330,87 @@ export function parseSubmissionResult(resultHtml: string): {
     submitted: false,
     errorMessage: "Could not confirm attendance submission from SPeCTRUM response"
   };
+}
+
+// shortcut: provisional Moodle 4.x timeline AJAX shape (core_calendar_get_action_events_by_timesort), verify against live SPeCTRUM response if empty
+export function parseUpcomingTasks(ajaxJson: string): UpcomingTask[] {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(ajaxJson);
+  } catch {
+    throw new AppError("PARSE_ERROR", "Failed to parse upcoming tasks JSON from SPeCTRUM", 502);
+  }
+
+  const items = Array.isArray(payload) ? payload : [payload];
+  const seen = new Set<string>();
+  const tasks: UpcomingTask[] = [];
+  const nowMs = Date.now();
+
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as {
+      error?: boolean;
+      data?: {
+        events?: Array<{
+          id?: number | string;
+          name?: string;
+          activityname?: string;
+          activitystr?: string;
+          modulename?: string;
+          timesort?: number;
+          timestart?: number;
+          overdue?: boolean;
+          url?: string;
+          action?: { url?: string };
+          course?: { fullname?: string; shortname?: string; viewurl?: string; id?: number };
+        }>;
+      };
+    };
+    if (record.error) continue;
+
+    for (const ev of record.data?.events ?? []) {
+      const id = ev.id !== undefined ? String(ev.id) : "";
+      const name = (ev.name ?? ev.activityname ?? "").replace(/\s+/g, " ").trim();
+      const ts = typeof ev.timesort === "number" ? ev.timesort : ev.timestart;
+      if (!id || !name || typeof ts !== "number" || !Number.isFinite(ts) || seen.has(id)) continue;
+      seen.add(id);
+
+      const courseUrlRaw =
+        ev.course?.viewurl ??
+        (ev.course?.id ? `${SPECTRUM_ORIGIN}/course/view.php?id=${ev.course.id}` : "");
+      const courseUrl = courseUrlRaw ? normalizeCourseUrl(courseUrlRaw) ?? undefined : undefined;
+      const courseName = (ev.course?.fullname ?? ev.course?.shortname ?? "Course")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      const candidateUrl = ev.action?.url ?? ev.url ?? "";
+      let safeUrl = courseUrl ?? `${SPECTRUM_ORIGIN}/my/`;
+      if (candidateUrl) {
+        try {
+          const parsed = new URL(candidateUrl, SPECTRUM_ORIGIN);
+          if (parsed.origin === SPECTRUM_ORIGIN) {
+            safeUrl = parsed.href;
+          }
+        } catch {
+          // keep fallback safeUrl
+        }
+      }
+
+      const activityName = (ev.modulename ?? ev.activitystr ?? "Activity").trim() || "Activity";
+      const dueMs = ts * 1000;
+      tasks.push({
+        id,
+        name,
+        courseName,
+        courseUrl,
+        activityName,
+        dueAt: new Date(dueMs).toISOString(),
+        overdue: Boolean(ev.overdue) || dueMs < nowMs,
+        url: safeUrl
+      });
+    }
+  }
+
+  tasks.sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt));
+  return tasks;
 }

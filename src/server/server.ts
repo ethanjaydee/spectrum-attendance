@@ -9,12 +9,15 @@ import type {
   AuthStatus,
   CourseAttendanceResult,
   CourseEntry,
+  DayOfWeek,
   NotifyCheckResponse,
   OpenSession,
   SessionStatus,
   SubmitAttendanceRequest,
   SubmitAttendanceResponse,
   SyncCoursesResponse,
+  TasksResponse,
+  TimetableSlot,
   WebhookStatus
 } from "../shared/types.js";
 import {
@@ -29,7 +32,8 @@ import {
   parseCourseAttendanceLinks,
   parseEnrolledCourses,
   parseSubmissionForm,
-  parseSubmissionResult
+  parseSubmissionResult,
+  parseUpcomingTasks
 } from "./parser.js";
 import {
   createSpectrumClient,
@@ -252,6 +256,59 @@ function validateCourseEntries(raw: unknown): CourseEntry[] {
       attendanceUrl,
       source: entry.source === "synced" ? "synced" : "manual",
       lastSyncedAt: typeof entry.lastSyncedAt === "string" ? entry.lastSyncedAt : undefined
+    });
+  }
+
+  return validated;
+}
+
+const VALID_DAYS = new Set<DayOfWeek>(["Mon", "Tue", "Wed", "Thu", "Fri"]);
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function validateTimetableSlots(raw: unknown): TimetableSlot[] {
+  if (!Array.isArray(raw)) {
+    throw new AppError("VALIDATION_ERROR", "slots must be an array", 400);
+  }
+  if (raw.length > 60) {
+    throw new AppError("VALIDATION_ERROR", "At most 60 timetable slots are allowed", 400);
+  }
+
+  const validated: TimetableSlot[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") {
+      throw new AppError("VALIDATION_ERROR", "Each timetable slot must be an object", 400);
+    }
+    const slot = item as Partial<TimetableSlot>;
+    const day = slot.day;
+    if (typeof day !== "string" || !VALID_DAYS.has(day as DayOfWeek)) {
+      throw new AppError("VALIDATION_ERROR", "day must be Mon, Tue, Wed, Thu, or Fri", 400);
+    }
+    const startTime = typeof slot.startTime === "string" ? slot.startTime.trim() : "";
+    const endTime = typeof slot.endTime === "string" ? slot.endTime.trim() : "";
+    if (!TIME_RE.test(startTime) || !TIME_RE.test(endTime) || startTime >= endTime) {
+      throw new AppError("VALIDATION_ERROR", "startTime and endTime must be valid HH:MM with start before end", 400);
+    }
+    const courseName = typeof slot.courseName === "string" ? slot.courseName.trim() : "";
+    if (!courseName || courseName.length > 160) {
+      throw new AppError("VALIDATION_ERROR", "courseName must be 1–160 characters", 400);
+    }
+    const location =
+      typeof slot.location === "string" && slot.location.trim()
+        ? slot.location.trim().slice(0, 120)
+        : undefined;
+    let courseUrl: string | undefined;
+    if (typeof slot.courseUrl === "string" && slot.courseUrl.trim()) {
+      courseUrl = validateSpectrumUrl(slot.courseUrl.trim(), ["/course/"]).href;
+    }
+
+    validated.push({
+      id: typeof slot.id === "string" && slot.id.trim() ? slot.id.trim().slice(0, 64) : crypto.randomUUID(),
+      day: day as DayOfWeek,
+      startTime,
+      endTime,
+      courseName,
+      location,
+      courseUrl
     });
   }
 
@@ -779,6 +836,33 @@ export function createRequestHandler(options: ServerOptions = {}) {
         const checkedAt = new Date().toISOString();
         const results = await scanOpenAttendance(token, courses, checkedAt);
         sendOk<AttendanceCheckResponse>(res, { results, checkedAt });
+        return;
+      }
+
+      if (pathname === "/api/tasks" && method === "GET") {
+        const token = requireToken(await store.readSession());
+        const { sesskey } = await spectrum.fetchDashboard(token);
+        if (!sesskey) {
+          throw new AppError("PARSE_ERROR", "Could not read SPeCTRUM session key for timeline", 502);
+        }
+        const ajaxJson = await spectrum.fetchUpcomingTasksAjax(token, sesskey);
+        sendOk<TasksResponse>(res, {
+          tasks: parseUpcomingTasks(ajaxJson),
+          fetchedAt: new Date().toISOString()
+        });
+        return;
+      }
+
+      if (pathname === "/api/timetable" && method === "GET") {
+        sendOk<TimetableSlot[]>(res, await store.readTimetable());
+        return;
+      }
+
+      if (pathname === "/api/timetable" && method === "PUT") {
+        const body = (await readJsonBody(req)) as { slots?: unknown };
+        const validated = validateTimetableSlots(body.slots);
+        await store.writeTimetable(validated);
+        sendOk<TimetableSlot[]>(res, validated);
         return;
       }
 

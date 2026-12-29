@@ -187,6 +187,31 @@ export function createSpectrumClient(fetchImpl: typeof fetch = fetch) {
       return res.body;
     },
 
+    async fetchUpcomingTasksAjax(token: string, sesskey: string): Promise<string> {
+      const url = validateSpectrumUrl(
+        `${SPECTRUM_ORIGIN}/lib/ajax/service.php?sesskey=${encodeURIComponent(sesskey)}&info=core_calendar_get_action_events_by_timesort`,
+        ["/lib/ajax/service.php"]
+      );
+      const payload = JSON.stringify([
+        {
+          index: 0,
+          methodname: "core_calendar_get_action_events_by_timesort",
+          args: {
+            limitnum: 30,
+            timesortfrom: Math.floor(Date.now() / 1000) - 7 * 86400,
+            limittononsuspendedevents: true
+          }
+        }
+      ]);
+      const res = await sendRequest(
+        token,
+        url,
+        { method: "POST", body: payload, contentType: "application/json" },
+        0
+      );
+      return res.body;
+    },
+
     async fetchCoursePage(token: string, courseUrl: string): Promise<string> {
       const url = validateSpectrumUrl(courseUrl, ["/course/"]);
       const res = await sendRequest(token, url, { method: "GET" }, 2);
