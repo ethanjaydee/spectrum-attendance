@@ -53,8 +53,7 @@ export function App() {
   const [view, setView] = useState<ViewMode>(() => readViewFromHash());
   const [activeTab, setActiveTab] = useState<DashboardTab>("attendance");
   const shellRef = useRef<HTMLDivElement | null>(null);
-  const loginPopupRef = useRef<Window | null>(null);
-  const [waitingForPopup, setWaitingForPopup] = useState(false);
+  const [waitingForLogin, setWaitingForLogin] = useState(false);
   const [auth, setAuth] = useState<AuthStatus>({ authRequired: false, authenticated: true });
   const [authLoaded, setAuthLoaded] = useState(false);
   const [secretInput, setSecretInput] = useState("");
@@ -290,25 +289,9 @@ export function App() {
     if (saved) setManualCookie("");
   }
 
-  function handleOpenLoginPopup(): void {
-    const width = 560;
-    const height = 720;
-    const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
-    const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
-    const popup = window.open(
-      "https://spectrum.um.edu.my/my/",
-      "spectrum-login",
-      `popup=yes,width=${width},height=${height},left=${left},top=${top}`
-    );
-    if (!popup) {
-      setSessionError(
-        "Popup blocked by browser. Allow popups for this site or paste MoodleSession manually below."
-      );
-      return;
-    }
-    loginPopupRef.current = popup;
+  function handleStartLogin(): void {
     setSessionError(null);
-    setWaitingForPopup(true);
+    setWaitingForLogin(true);
   }
 
   async function handleClearSession(): Promise<void> {
@@ -566,30 +549,23 @@ export function App() {
   }, [view, locked, sessionLoaded, sessionReady]);
 
   useEffect(() => {
-    if (!waitingForPopup || sessionReady) return;
+    if (!waitingForLogin || sessionReady) return;
     let ticks = 0;
     let cancelled = false;
     const timer = window.setInterval(() => {
       ticks++;
       if (ticks > 150) {
         window.clearInterval(timer);
-        setWaitingForPopup(false);
+        setWaitingForLogin(false);
         return;
       }
-      const closed = !loginPopupRef.current || loginPopupRef.current.closed;
       void (async () => {
-        const res = await getSession(session.configured || closed);
+        const res = await getSession(session.configured);
         if (cancelled) return;
         if (res.ok && res.data.configured && res.data.valid) {
-          loginPopupRef.current?.close();
-          loginPopupRef.current = null;
-          window.focus();
-          setWaitingForPopup(false);
+          setWaitingForLogin(false);
           setSession(res.data);
           setSessionError(null);
-        } else if (closed) {
-          loginPopupRef.current = null;
-          setWaitingForPopup(false);
         }
       })();
     }, 2000);
@@ -597,7 +573,7 @@ export function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [waitingForPopup, sessionReady, session.configured]);
+  }, [waitingForLogin, sessionReady, session.configured]);
 
   const navChipLabel = locked
     ? "LOCKED"
@@ -740,13 +716,15 @@ export function App() {
                 Sign in to SPeCTRUM in your browser to connect your session. With the companion extension installed, it syncs automatically when you return to this tab.
               </p>
               <div className={styles.connectActions}>
-                <button
-                  type="button"
-                  onClick={handleOpenLoginPopup}
+                <a
+                  href="https://spectrum.um.edu.my/my/"
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={handleStartLogin}
                   className={styles.buttonPrimary}
                 >
-                  {waitingForPopup ? "Waiting for sign-in..." : "Sign in to SPeCTRUM"}
-                </button>
+                  {waitingForLogin ? "Waiting for sign-in..." : "Sign in to SPeCTRUM"}
+                </a>
                 <button
                   type="button"
                   disabled={sessionBusy}
@@ -756,9 +734,9 @@ export function App() {
                   {sessionBusy ? "Checking" : "Check connection"}
                 </button>
               </div>
-              {waitingForPopup && (
+              {waitingForLogin && (
                 <p role="status" className={styles.metaText}>
-                  Complete sign-in in the popup — this page will unlock and close the popup automatically.
+                  Sign in to SPeCTRUM in the new tab, then return here — this page unlocks automatically once synced.
                 </p>
               )}
               {sessionError && (
