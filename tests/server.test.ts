@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createServer } from "../src/server/server.js";
+import { createServer, runScheduledNotificationCheck } from "../src/server/server.js";
 import { createSpectrumClient } from "../src/server/spectrumClient.js";
 import { createStore } from "../src/server/store.js";
 
@@ -431,5 +431,40 @@ describe("local proxy server", () => {
       data: { expiredAlertSent: false }
     });
     expect(webhookFetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("runs scheduled notification check directly and sends a Discord alert", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+    await store.writeWebhookUrl("https://discord.com/api/webhooks/1234567890/TOKEN_SCHED_9999");
+    await store.writeCourses([
+      {
+        id: "c1",
+        courseName: "WIX1001",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=123456",
+        source: "synced"
+      }
+    ]);
+
+    const openHtml = await readFixture("attendance-open.html");
+    const formHtml = await readFixture("submit-form-password.html");
+    fetchMock
+      .mockResolvedValueOnce(new Response(openHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(formHtml, { status: 200 }));
+    webhookFetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+
+    const summary = await runScheduledNotificationCheck({
+      dataDir: tmpDir,
+      spectrumClient: createSpectrumClient(fetchMock),
+      webhookFetch: webhookFetchMock
+    });
+
+    expect(summary).toMatchObject({
+      checkedCourses: 1,
+      openSessionsFound: 1,
+      alertsSent: 1,
+      expiredAlertSent: false
+    });
+    expect(webhookFetchMock).toHaveBeenCalledTimes(1);
   });
 });

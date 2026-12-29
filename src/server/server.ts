@@ -302,11 +302,10 @@ export interface ServerOptions {
   webhookFetch?: typeof fetch;
 }
 
-export function createRequestHandler(options: ServerOptions = {}) {
+function createNotificationRunner(options: ServerOptions = {}) {
   const store = createStore(options.dataDir);
   const spectrum = options.spectrumClient ?? createSpectrumClient();
   const webhookFetch = options.webhookFetch ?? fetch;
-  const clientDistDir = options.clientDistDir ?? path.resolve(process.cwd(), "dist/client");
 
   async function scanOpenAttendance(token: string, courses: CourseEntry[], checkedAt: string) {
     return mapWithConcurrency(
@@ -473,6 +472,17 @@ export function createRequestHandler(options: ServerOptions = {}) {
       checkedAt
     };
   }
+
+  return { store, spectrum, webhookFetch, scanOpenAttendance, runNotificationCheck };
+}
+
+export async function runScheduledNotificationCheck(options: ServerOptions = {}): Promise<NotifyCheckResponse> {
+  return createNotificationRunner(options).runNotificationCheck();
+}
+
+export function createRequestHandler(options: ServerOptions = {}) {
+  const { store, spectrum, webhookFetch, scanOpenAttendance, runNotificationCheck } = createNotificationRunner(options);
+  const clientDistDir = options.clientDistDir ?? path.resolve(process.cwd(), "dist/client");
 
   return async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const isVercel = process.env.VERCEL === "1";

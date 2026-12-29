@@ -122,8 +122,8 @@ const DEFAULT_NOTIFY_STATE: NotifyState = {
 };
 
 export function createStore(overrideDir?: string) {
-  const upstashUrl = !overrideDir ? process.env.UPSTASH_REDIS_REST_URL : undefined;
-  const upstashToken = !overrideDir ? process.env.UPSTASH_REDIS_REST_TOKEN : undefined;
+  const upstashUrl = !overrideDir ? (process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL) : undefined;
+  const upstashToken = !overrideDir ? (process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN) : undefined;
   const useRedis = Boolean(upstashUrl && upstashToken);
 
   const dataDir = resolveDataDir(overrideDir);
