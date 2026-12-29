@@ -37,8 +37,11 @@ import {
 } from "./discord.js";
 import {
   AppError,
-  filterCoursesByMaya,
+  extractCourseCode,
+  extractOccTokens,
+  filterCoursesByOccMap,
   normalizeOcc,
+  parseAttendanceSchedule,
   parseAttendanceTable,
   parseCourseAttendanceLinks,
   parseEnrolledCourses,
@@ -53,7 +56,77 @@ import {
   type SpectrumClient
 } from "./spectrumClient.js";
 import { createSteelClient, type SteelClient } from "./steel.js";
-import { createStore } from "./store.js";
+import { createStore, type Store } from "./store.js";
+
+async function tryRefreshSession(store: Store, spectrum: SpectrumClient): Promise<string | null> {
+  const auth = await store.readSessionAuth();
+  if (!auth?.mobileToken || !auth.privateToken || typeof auth.userId !== "number") {
+    return null;
+  }
+  const fresh = await spectrum.refreshMoodleSessionFromMobileToken(
+    auth.mobileToken,
+    auth.privateToken,
+    auth.userId
+  );
+  if (!fresh) return null;
+  await store.writeSession(fresh, {
+    mobileToken: auth.mobileToken,
+    privateToken: auth.privateToken,
+    userId: auth.userId
+  });
+  return fresh;
+}
+
+async function extractTimetableFromCourses(
+  spectrum: SpectrumClient,
+  token: string,
+  courses: CourseEntry[],
+  occByCourse: Map<string, Set<string>>
+): Promise<MayaTimetableSlot[]> {
+  const limited = courses.slice(0, 15);
+  const lists = await mapWithConcurrency(limited, UPSTREAM_CONCURRENCY, async (course) => {
+    try {
+      const html = await spectrum.fetchAttendanceAllSessionsPage(token, course.attendanceUrl);
+      const code = extractCourseCode(course.courseName);
+      const defaultOcc = code ? [...(occByCourse.get(code) ?? [])][0] : undefined;
+      return parseAttendanceSchedule(html, course.courseName, defaultOcc);
+    } catch (err) {
+      if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
+      return [] as MayaTimetableSlot[];
+    }
+  });
+  const seen = new Set<string>();
+  const deduped: MayaTimetableSlot[] = [];
+  for (const slot of lists.flat()) {
+    if (seen.has(slot.id)) continue;
+    seen.add(slot.id);
+    deduped.push(slot);
+  }
+  return deduped;
+}
+
+function extractOccsFromGroupNames(names: string[]): string[] {
+  const seen = new Set<string>();
+  const occs: string[] = [];
+  for (const name of names) {
+    const parsed = extractOccTokens(name);
+    if (parsed.length > 0) {
+      for (const t of parsed) {
+        if (!seen.has(t)) {
+          seen.add(t);
+          occs.push(t);
+        }
+      }
+    } else if (/^\d+[A-Za-z]?$/.test(name.trim())) {
+      const norm = normalizeOcc(name);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        occs.push(norm);
+      }
+    }
+  }
+  return occs;
+}
 
 const MAX_BODY_BYTES = 64 * 1024;
 const UPSTREAM_CONCURRENCY = 3;
@@ -513,7 +586,7 @@ function createNotificationRunner(options: ServerOptions = {}) {
       throw new AppError("VALIDATION_ERROR", "No Discord webhook URL is configured", 400);
     }
 
-    const token = await store.readSession();
+    let activeToken = await store.readSession();
     const courses = await store.readCourses();
     const state = await store.readNotifyState();
     const nowMs = Date.now();
@@ -531,7 +604,11 @@ function createNotificationRunner(options: ServerOptions = {}) {
       return true;
     };
 
-    if (!token) {
+    if (!activeToken) {
+      activeToken = await tryRefreshSession(store, spectrum);
+    }
+
+    if (!activeToken) {
       const expiredAlertSent = await maybeSendExpiryAlert(
         "SPeCTRUM attendance check skipped: no MoodleSession cookie is saved. Open your dashboard to paste a fresh cookie."
       );
@@ -548,27 +625,55 @@ function createNotificationRunner(options: ServerOptions = {}) {
       };
     }
 
+    let token = activeToken;
     let results: CourseAttendanceResult[];
     try {
       results = await scanOpenAttendance(token, courses, checkedAt);
     } catch (err) {
       if (err instanceof AppError && err.code === "SESSION_EXPIRED") {
-        const expiredAlertSent = await maybeSendExpiryAlert(
-          "Your SPeCTRUM MoodleSession cookie expired. Sign in to spectrum.um.edu.my and paste a fresh cookie in your dashboard."
-        );
-        return {
-          checkedCourses: courses.length,
-          openSessionsFound: 0,
-          autoSubmitted: 0,
-          autoFailed: 0,
-          skippedPassword: 0,
-          alertsSent: 0,
-          expiredAlertSent,
-          warnings: [err.message],
-          checkedAt
-        };
+        const refreshed = await tryRefreshSession(store, spectrum);
+        if (refreshed) {
+          token = refreshed;
+          try {
+            results = await scanOpenAttendance(token, courses, checkedAt);
+          } catch (retryErr) {
+            if (retryErr instanceof AppError && retryErr.code === "SESSION_EXPIRED") {
+              const expiredAlertSent = await maybeSendExpiryAlert(
+                "Your SPeCTRUM MoodleSession cookie expired. Sign in to spectrum.um.edu.my and paste a fresh cookie in your dashboard."
+              );
+              return {
+                checkedCourses: courses.length,
+                openSessionsFound: 0,
+                autoSubmitted: 0,
+                autoFailed: 0,
+                skippedPassword: 0,
+                alertsSent: 0,
+                expiredAlertSent,
+                warnings: [retryErr.message],
+                checkedAt
+              };
+            }
+            throw retryErr;
+          }
+        } else {
+          const expiredAlertSent = await maybeSendExpiryAlert(
+            "Your SPeCTRUM MoodleSession cookie expired. Sign in to spectrum.um.edu.my and paste a fresh cookie in your dashboard."
+          );
+          return {
+            checkedCourses: courses.length,
+            openSessionsFound: 0,
+            autoSubmitted: 0,
+            autoFailed: 0,
+            skippedPassword: 0,
+            alertsSent: 0,
+            expiredAlertSent,
+            warnings: [err.message],
+            checkedAt
+          };
+        }
+      } else {
+        throw err;
       }
-      throw err;
     }
 
     state.expiryAlertedAt = null;
@@ -872,23 +977,54 @@ export function createRequestHandler(options: ServerOptions = {}) {
       }
 
       if (pathname === "/api/session" && method === "GET") {
-        const token = await store.readSession();
-        if (!token) {
-          sendOk<SessionStatus>(res, { configured: false, valid: false, checkedAt: null });
+        const auth = await store.readSessionAuth();
+        if (!auth?.moodleSession) {
+          sendOk<SessionStatus>(res, {
+            configured: false,
+            valid: false,
+            checkedAt: null,
+            mobileTokenConfigured: false
+          });
           return;
         }
+        const mobileTokenConfigured = Boolean(auth.mobileToken);
         const shouldVerify = requestUrl.searchParams.get("verify") === "1";
         if (!shouldVerify) {
-          sendOk<SessionStatus>(res, { configured: true, valid: true, checkedAt: null });
+          sendOk<SessionStatus>(res, {
+            configured: true,
+            valid: true,
+            checkedAt: null,
+            mobileTokenConfigured
+          });
           return;
         }
         const checkedAt = new Date().toISOString();
         try {
-          await spectrum.verifySession(token);
-          sendOk<SessionStatus>(res, { configured: true, valid: true, checkedAt });
+          await spectrum.verifySession(auth.moodleSession);
+          sendOk<SessionStatus>(res, {
+            configured: true,
+            valid: true,
+            checkedAt,
+            mobileTokenConfigured
+          });
         } catch (err) {
           if (err instanceof AppError && err.code === "SESSION_EXPIRED") {
-            sendOk<SessionStatus>(res, { configured: true, valid: false, checkedAt });
+            const refreshed = await tryRefreshSession(store, spectrum);
+            if (refreshed) {
+              sendOk<SessionStatus>(res, {
+                configured: true,
+                valid: true,
+                checkedAt,
+                mobileTokenConfigured
+              });
+              return;
+            }
+            sendOk<SessionStatus>(res, {
+              configured: true,
+              valid: false,
+              checkedAt,
+              mobileTokenConfigured
+            });
             return;
           }
           throw err;
@@ -907,11 +1043,17 @@ export function createRequestHandler(options: ServerOptions = {}) {
           );
         }
         await spectrum.verifySession(rawCookie);
-        const checkedAt = await store.writeSession(rawCookie);
+        const mobile = await spectrum.exchangeMobileToken(rawCookie).catch(() => null);
+        const checkedAt = await store.writeSession(rawCookie, mobile ?? undefined);
         const state = await store.readNotifyState();
         state.expiryAlertedAt = null;
         await store.writeNotifyState(state);
-        sendOk<SessionStatus>(res, { configured: true, valid: true, checkedAt });
+        sendOk<SessionStatus>(res, {
+          configured: true,
+          valid: true,
+          checkedAt,
+          mobileTokenConfigured: Boolean(mobile?.mobileToken)
+        });
         return;
       }
 
@@ -996,14 +1138,20 @@ export function createRequestHandler(options: ServerOptions = {}) {
         if (moodleSession) {
           try {
             await spectrum.verifySession(moodleSession);
-            const checkedAt = await store.writeSession(moodleSession);
+            const mobile = await spectrum.exchangeMobileToken(moodleSession).catch(() => null);
+            const checkedAt = await store.writeSession(moodleSession, mobile ?? undefined);
             const state = await store.readNotifyState();
             state.expiryAlertedAt = null;
             await store.writeNotifyState(state);
             await steel.releaseSession(apiKey, sessionId).catch(() => undefined);
             sendOk<RemoteLoginPollResponse>(res, {
               status: "connected",
-              session: { configured: true, valid: true, checkedAt }
+              session: {
+                configured: true,
+                valid: true,
+                checkedAt,
+                mobileTokenConfigured: Boolean(mobile?.mobileToken)
+              }
             });
             return;
           } catch (err) {
@@ -1216,11 +1364,114 @@ export function createRequestHandler(options: ServerOptions = {}) {
         }
 
         const maya = await store.readMaya();
-        const { kept, filteredOut } = filterCoursesByMaya([...syncedMap.values()], maya.slots);
+        const occByCourse = new Map<string, Set<string>>();
+        const detectedOccs: Record<string, string[]> = {};
+
+        for (const slot of maya.slots) {
+          const code = slot.courseCode.trim().toUpperCase();
+          if (!code) continue;
+          let set = occByCourse.get(code);
+          if (!set) {
+            set = new Set<string>();
+            occByCourse.set(code, set);
+          }
+          const normOcc = normalizeOcc(slot.occ);
+          if (normOcc) set.add(normOcc);
+        }
+
+        const auth = await store.readSessionAuth();
+        if (auth?.mobileToken && typeof auth.userId === "number") {
+          const courseIdMap = new Map<number, string>();
+          for (const c of discoveredCourses) {
+            try {
+              const cid = Number(new URL(c.courseUrl).searchParams.get("id"));
+              const code = extractCourseCode(c.courseName);
+              if (Number.isInteger(cid) && cid > 0 && code) {
+                courseIdMap.set(cid, code);
+              }
+            } catch {
+              // skip invalid courseUrl
+            }
+          }
+          if (courseIdMap.size > 0) {
+            const groupsByCourse = await spectrum.fetchUserCourseGroups(
+              auth.mobileToken,
+              auth.userId,
+              [...courseIdMap.keys()]
+            );
+            for (const [cid, groupNames] of groupsByCourse.entries()) {
+              const code = courseIdMap.get(cid);
+              if (!code) continue;
+              const occs = extractOccsFromGroupNames(groupNames);
+              if (occs.length > 0) {
+                detectedOccs[code] = occs;
+                let set = occByCourse.get(code);
+                if (!set) {
+                  set = new Set<string>();
+                  occByCourse.set(code, set);
+                }
+                for (const o of occs) set.add(o);
+              }
+            }
+          }
+        }
+
+        const { kept, filteredOut } = filterCoursesByOccMap([...syncedMap.values()], occByCourse);
 
         const merged = [...manualEntries, ...kept];
         await store.writeCourses(merged);
-        sendOk<SyncCoursesResponse>(res, { courses: merged, warnings, filteredOut });
+
+        const scheduleSlots = await extractTimetableFromCourses(spectrum, token, merged, occByCourse);
+        if (scheduleSlots.length > 0) {
+          await store.writeMaya({ slots: scheduleSlots, syncedAt: new Date().toISOString() });
+        }
+
+        sendOk<SyncCoursesResponse>(res, {
+          courses: merged,
+          warnings,
+          filteredOut,
+          ...(Object.keys(detectedOccs).length > 0 ? { detectedOccs } : {})
+        });
+        return;
+      }
+
+      if (pathname === "/api/timetable/sync" && method === "POST") {
+        const token = requireToken(await store.readSession());
+        const courses = await store.readCourses();
+        const occByCourse = new Map<string, Set<string>>();
+
+        const auth = await store.readSessionAuth();
+        if (auth?.mobileToken && typeof auth.userId === "number") {
+          const courseIdMap = new Map<number, string>();
+          for (const c of courses) {
+            if (!c.courseUrl) continue;
+            try {
+              const cid = Number(new URL(c.courseUrl).searchParams.get("id"));
+              const code = extractCourseCode(c.courseName);
+              if (Number.isInteger(cid) && cid > 0 && code) courseIdMap.set(cid, code);
+            } catch {
+              // ignore invalid courseUrl
+            }
+          }
+          if (courseIdMap.size > 0) {
+            const groupsByCourse = await spectrum.fetchUserCourseGroups(
+              auth.mobileToken,
+              auth.userId,
+              [...courseIdMap.keys()]
+            );
+            for (const [cid, groupNames] of groupsByCourse.entries()) {
+              const code = courseIdMap.get(cid);
+              if (!code) continue;
+              const occs = extractOccsFromGroupNames(groupNames);
+              if (occs.length > 0) occByCourse.set(code, new Set(occs));
+            }
+          }
+        }
+
+        const slots = await extractTimetableFromCourses(spectrum, token, courses, occByCourse);
+        const timetable: MayaTimetable = { slots, syncedAt: new Date().toISOString() };
+        await store.writeMaya(timetable);
+        sendOk<MayaTimetable>(res, timetable);
         return;
       }
 

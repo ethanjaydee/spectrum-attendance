@@ -14,23 +14,23 @@ function getTodayShort(): DayOfWeek {
 interface TimetablePanelProps {
   timetable: MayaTimetable;
   busy: boolean;
-  remoteLoginAvailable?: boolean;
-  remoteBusy?: boolean;
+  sessionReady?: boolean;
+  courseCount?: number;
   error: string | null;
   onSaveSlots: (slots: MayaTimetableSlot[]) => Promise<boolean>;
   onClear: () => Promise<void>;
-  onSyncFromMaya?: () => Promise<void>;
+  onSyncFromSpectrum?: () => Promise<void>;
 }
 
 export function TimetablePanel({
   timetable,
   busy,
-  remoteLoginAvailable = false,
-  remoteBusy = false,
+  sessionReady = false,
+  courseCount = 0,
   error,
   onSaveSlots,
   onClear,
-  onSyncFromMaya
+  onSyncFromSpectrum
 }: TimetablePanelProps) {
   const [courseCode, setCourseCode] = useState("");
   const [occ, setOcc] = useState("");
@@ -88,24 +88,19 @@ export function TimetablePanel({
           </h2>
           <p className={styles.helperText}>
             {timetable.syncedAt
-              ? `Last synced ${new Date(timetable.syncedAt).toLocaleString()} · used to filter SPeCTRUM courses by course code and OCC.`
-              : "Sync from MAYA via the browser extension or add classes manually to filter SPeCTRUM courses by OCC."}
+              ? `Last synced ${new Date(timetable.syncedAt).toLocaleString()} · auto-filters SPeCTRUM courses by course code and OCC.`
+              : "Pull recurring class schedules straight from SPeCTRUM Attendance modules, or add slots manually."}
           </p>
         </div>
         <div className={styles.buttonGroup}>
-          {onSyncFromMaya && (
+          {onSyncFromSpectrum && (
             <button
               type="button"
-              disabled={busy || remoteBusy || !remoteLoginAvailable}
-              onClick={() => void onSyncFromMaya()}
+              disabled={busy || !sessionReady || courseCount === 0}
+              onClick={() => void onSyncFromSpectrum()}
               className={styles.buttonPrimary}
-              title={
-                remoteLoginAvailable
-                  ? "Open MAYA in the built-in browser to sync your timetable"
-                  : "Set STEEL_API_KEY in Vercel environment variables to enable in-app MAYA sync"
-              }
             >
-              {remoteBusy ? "Starting browser..." : "Sync from MAYA"}
+              {busy ? "Syncing..." : "Sync from SPeCTRUM"}
             </button>
           )}
           {timetable.slots.length > 0 && (
@@ -141,9 +136,9 @@ export function TimetablePanel({
 
       {timetable.slots.length === 0 ? (
         <div className={styles.emptyState}>
-          <p className={styles.emptyTitle}>No MAYA timetable synced yet</p>
+          <p className={styles.emptyTitle}>No timetable synced yet</p>
           <p className={styles.metaText}>
-            Open your timetable on <code>maya.um.edu.my</code>, click the extension popup, and press <strong>Sync MAYA timetable</strong> — or add your slots below.
+            Click <strong>Sync from SPeCTRUM</strong> to extract recurring class times from your tracked Attendance modules, or add your slots below.
           </p>
         </div>
       ) : (

@@ -1101,4 +1101,206 @@ describe("local proxy server", () => {
     const store = createStore(tmpDir);
     expect((await store.readMaya()).slots).toHaveLength(1);
   });
+
+  it("upgrades MoodleSession to a Moodle Mobile token without leaking raw tokens", async () => {
+    const dashHtml = await readFixture("dashboard.html");
+    const encoded = Buffer.from("sig:::MOBILE_SECRET_TOKEN_1:::PRIVATE_SECRET_TOKEN_2", "utf8").toString(
+      "base64"
+    );
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/my/")) return new Response(dashHtml, { status: 200 });
+      if (url.includes("/admin/tool/mobile/launch.php")) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: `moodlemobile://token=${encoded}` }
+        });
+      }
+      if (url.includes("/webservice/rest/server.php")) {
+        return new Response(JSON.stringify({ userid: 4242 }), { status: 200 });
+      }
+      return new Response("", { status: 404 });
+    });
+
+    const putRes = await fetch(`${baseUrl}/api/session`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ moodleSession: "cookie-abc" })
+    });
+    const text = await putRes.text();
+    expect(putRes.status).toBe(200);
+    expect(text).not.toContain("MOBILE_SECRET_TOKEN_1");
+    expect(text).not.toContain("PRIVATE_SECRET_TOKEN_2");
+    expect(JSON.parse(text)).toMatchObject({
+      ok: true,
+      data: { configured: true, valid: true, mobileTokenConfigured: true }
+    });
+
+    const store = createStore(tmpDir);
+    const auth = await store.readSessionAuth();
+    expect(auth).toMatchObject({
+      moodleSession: "cookie-abc",
+      mobileToken: "MOBILE_SECRET_TOKEN_1",
+      privateToken: "PRIVATE_SECRET_TOKEN_2",
+      userId: 4242
+    });
+  });
+
+  it("auto-refreshes an expired MoodleSession via mobile token during scheduled check", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("expired-cookie", {
+      mobileToken: "mob-tok",
+      privateToken: "priv-tok",
+      userId: 4242
+    });
+    await store.writeWebhookUrl("https://discord.com/api/webhooks/1234567890/TOKEN_REFRESH_1");
+    await store.writeCourses([
+      {
+        id: "mod-123456",
+        courseName: "WIX1002",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=123456",
+        source: "manual"
+      }
+    ]);
+
+    const emptyHtml = await readFixture("attendance-empty.html");
+    let firstAttendanceHit = true;
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/webservice/rest/server.php")) {
+        return new Response(
+          JSON.stringify({
+            key: "autokey999",
+            autologinurl: "https://spectrum.um.edu.my/admin/tool/mobile/autologin.php"
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/admin/tool/mobile/autologin.php")) {
+        return new Response(null, {
+          status: 302,
+          headers: { "set-cookie": "MoodleSession=fresh-renewed-cookie; Path=/; HttpOnly" }
+        });
+      }
+      if (url.includes("/mod/attendance/view.php")) {
+        const cookieHeader = (init?.headers as Record<string, string> | undefined)?.Cookie ?? "";
+        if (firstAttendanceHit || cookieHeader.includes("expired-cookie")) {
+          firstAttendanceHit = false;
+          return new Response(null, {
+            status: 303,
+            headers: { location: "https://spectrum.um.edu.my/login/index.php" }
+          });
+        }
+        return new Response(emptyHtml, { status: 200 });
+      }
+      return new Response("", { status: 404 });
+    });
+
+    const summary = await runScheduledNotificationCheck({
+      dataDir: tmpDir,
+      spectrumClient: createSpectrumClient(fetchMock),
+      webhookFetch: webhookFetchMock
+    });
+
+    expect(summary).toMatchObject({
+      checkedCourses: 1,
+      expiredAlertSent: false,
+      alertsSent: 0
+    });
+    expect(webhookFetchMock).not.toHaveBeenCalled();
+    expect(await store.readSession()).toBe("fresh-renewed-cookie");
+  });
+
+  it("auto-filters OCCs using Moodle groups on sync and extracts weekly timetable on /api/timetable/sync", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token", {
+      mobileToken: "mob-tok",
+      privateToken: "priv-tok",
+      userId: 4242
+    });
+
+    const dashHtml = await readFixture("dashboard.html");
+    const courseHtml = `
+      <html>
+        <script>var M={};M.cfg={"sesskey":"abc"};</script>
+        <div class="usermenu"></div>
+        <a href="https://spectrum.um.edu.my/mod/attendance/view.php?id=111"><span class="instancename">Attendance OCC4</span></a>
+        <a href="https://spectrum.um.edu.my/mod/attendance/view.php?id=222"><span class="instancename">Attendance OCC 7</span></a>
+      </html>
+    `;
+    const scheduleHtml = `
+      <html>
+        <script>var M={};M.cfg={"sesskey":"abc"};</script>
+        <div class="usermenu"></div>
+        <table>
+          <tr><td>Tue 6 Jan 2026</td><td>08:00 - 11:00</td><td>Lecture</td></tr>
+        </table>
+      </html>
+    `;
+    const emptyAuthHtml =
+      '<html><script>var M={};M.cfg={"sesskey":"abc"};</script><div class="usermenu"></div></html>';
+    const ajaxCourses = JSON.stringify([
+      {
+        error: false,
+        data: {
+          courses: [
+            {
+              id: 501,
+              fullname: "WIX1002 FUNDAMENTALS OF PROGRAMMING",
+              viewurl: "https://spectrum.um.edu.my/course/view.php?id=501"
+            }
+          ]
+        }
+      }
+    ]);
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/my/")) return new Response(dashHtml, { status: 200 });
+      if (url.includes("/lib/ajax/service.php")) return new Response(ajaxCourses, { status: 200 });
+      if (url.includes("/course/view.php?id=501")) return new Response(courseHtml, { status: 200 });
+      if (url.includes("/webservice/rest/server.php")) {
+        const body = String(init?.body ?? "");
+        if (body.includes("core_group_get_course_user_groups") && body.includes("courseid=501")) {
+          return new Response(JSON.stringify({ groups: [{ name: "OCC 4" }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ groups: [] }), { status: 200 });
+      }
+      if (url.includes("/mod/attendance/view.php") && url.includes("view=5")) {
+        return new Response(scheduleHtml, { status: 200 });
+      }
+      return new Response(emptyAuthHtml, { status: 200 });
+    });
+
+    const syncRes = await fetch(`${baseUrl}/api/courses/sync`, { method: "POST" });
+    expect(syncRes.status).toBe(200);
+    const syncPayload = (await syncRes.json()) as {
+      ok: true;
+      data: {
+        courses: Array<{ attendanceUrl: string }>;
+        filteredOut: Array<{ attendanceUrl: string }>;
+        detectedOccs: Record<string, string[]>;
+      };
+    };
+    expect(syncPayload.data.detectedOccs).toEqual({ WIX1002: ["4"] });
+    expect(syncPayload.data.courses.map((c) => c.attendanceUrl)).toContain(
+      "https://spectrum.um.edu.my/mod/attendance/view.php?id=111"
+    );
+    expect(syncPayload.data.filteredOut.map((c) => c.attendanceUrl)).toContain(
+      "https://spectrum.um.edu.my/mod/attendance/view.php?id=222"
+    );
+
+    const ttRes = await fetch(`${baseUrl}/api/timetable/sync`, { method: "POST" });
+    expect(ttRes.status).toBe(200);
+    expect(await ttRes.json()).toMatchObject({
+      ok: true,
+      data: {
+        slots: [
+          { courseCode: "WIX1002", occ: "4", day: "Tue", startTime: "08:00", endTime: "11:00" }
+        ]
+      }
+    });
+  });
 });

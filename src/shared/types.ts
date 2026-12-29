@@ -15,6 +15,7 @@ export interface SessionStatus {
   configured: boolean;
   valid: boolean;
   checkedAt: string | null;
+  mobileTokenConfigured?: boolean;
 }
 
 export interface CourseEntry {
@@ -67,6 +68,7 @@ export interface SyncCoursesResponse {
   courses: CourseEntry[];
   warnings: string[];
   filteredOut?: CourseEntry[];
+  detectedOccs?: Record<string, string[]>;
 }
 
 export interface AuthStatus {

@@ -155,6 +155,10 @@ export function clearMaya(): Promise<ApiResponse<MayaTimetable>> {
   return request<MayaTimetable>("/api/maya", { method: "DELETE" });
 }
 
+export function syncTimetableFromSpectrum(): Promise<ApiResponse<MayaTimetable>> {
+  return request<MayaTimetable>("/api/timetable/sync", { method: "POST" });
+}
+
 export function getRemoteLoginStatus(): Promise<ApiResponse<RemoteLoginStatus>> {
   return request<RemoteLoginStatus>("/api/remote-login/status");
 }

@@ -7,9 +7,11 @@ import {
   extractOccTokens,
   extractSesskey,
   filterCoursesByMaya,
+  parseAttendanceSchedule,
   parseAttendanceTable,
   parseCourseAttendanceLinks,
   parseEnrolledCourses,
+  parseMobileLaunchToken,
   parseSubmissionForm,
   parseSubmissionResult,
   parseUpcomingTasks
@@ -253,5 +255,42 @@ describe("parser", () => {
     const unfiltered = filterCoursesByMaya(courses, []);
     expect(unfiltered.kept).toHaveLength(5);
     expect(unfiltered.filteredOut).toHaveLength(0);
+  });
+
+  it("parses Moodle Mobile launch tokens from deep-link redirects", () => {
+    const encoded = Buffer.from("sig123:::MOB_TOK_ABC:::PRIV_TOK_XYZ", "utf8").toString("base64");
+    expect(parseMobileLaunchToken(`moodlemobile://token=${encoded}`)).toEqual({
+      mobileToken: "MOB_TOK_ABC",
+      privateToken: "PRIV_TOK_XYZ"
+    });
+    expect(parseMobileLaunchToken("https://spectrum.um.edu.my/my/")).toBeNull();
+  });
+
+  it("parses recurring weekly timetable slots from attendance view=5 HTML", () => {
+    const html = `
+      <table>
+        <tr><td>Tue 6 Jan 2026</td><td>8:00AM - 11:00AM</td><td>Lecture</td></tr>
+        <tr><td>Tue 13 Jan 2026</td><td>8:00AM - 11:00AM</td><td>Lecture</td></tr>
+        <tr><td>Thu 8 Jan 2026</td><td>14:00 - 16:00</td><td>Tutorial</td></tr>
+      </table>
+    `;
+    const slots = parseAttendanceSchedule(html, "WIX1002 FUNDAMENTALS — Attendance OCC4");
+    expect(slots).toHaveLength(2);
+    expect(slots[0]).toMatchObject({
+      courseCode: "WIX1002",
+      occ: "4",
+      day: "Tue",
+      startTime: "08:00",
+      endTime: "11:00",
+      activityType: "Lecture"
+    });
+    expect(slots[1]).toMatchObject({
+      courseCode: "WIX1002",
+      occ: "4",
+      day: "Thu",
+      startTime: "14:00",
+      endTime: "16:00",
+      activityType: "Tutorial"
+    });
   });
 });

@@ -9,9 +9,20 @@ import type {
   MayaTimetableSlot
 } from "../shared/types.js";
 
+export interface StoredSessionAuth {
+  moodleSession: string;
+  mobileToken?: string;
+  privateToken?: string;
+  userId?: number;
+  updatedAt: string;
+}
+
 interface SessionFile {
   version: 1;
   moodleSession: string;
+  mobileToken?: string;
+  privateToken?: string;
+  userId?: number;
   updatedAt: string;
 }
 
@@ -191,11 +202,28 @@ export function createStore(overrideDir?: string) {
     dataDir,
     backend: useRedis ? "upstash-redis" : "local-file",
 
-    async readSession(): Promise<string | null> {
+    async readSessionAuth(): Promise<StoredSessionAuth | null> {
       if (useRedis && upstashUrl && upstashToken) {
         const value = await redisCommand(upstashUrl, upstashToken, ["GET", "spectrum:session"]);
         if (typeof value !== "string" || !value) return null;
-        return decryptSecret(value);
+        const decrypted = decryptSecret(value);
+        if (!decrypted) return null;
+        if (decrypted.trim().startsWith("{")) {
+          try {
+            const parsed = JSON.parse(decrypted) as Partial<StoredSessionAuth>;
+            if (typeof parsed.moodleSession !== "string" || !parsed.moodleSession) return null;
+            return {
+              moodleSession: parsed.moodleSession,
+              mobileToken: typeof parsed.mobileToken === "string" ? parsed.mobileToken : undefined,
+              privateToken: typeof parsed.privateToken === "string" ? parsed.privateToken : undefined,
+              userId: typeof parsed.userId === "number" ? parsed.userId : undefined,
+              updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : ""
+            };
+          } catch {
+            return null;
+          }
+        }
+        return { moodleSession: decrypted, updatedAt: "" };
       }
       try {
         const raw = await fs.readFile(sessionPath, "utf8");
@@ -203,20 +231,44 @@ export function createStore(overrideDir?: string) {
         if (parsed.version !== 1 || typeof parsed.moodleSession !== "string" || !parsed.moodleSession) {
           return null;
         }
-        return parsed.moodleSession;
+        return {
+          moodleSession: parsed.moodleSession,
+          mobileToken: typeof parsed.mobileToken === "string" ? parsed.mobileToken : undefined,
+          privateToken: typeof parsed.privateToken === "string" ? parsed.privateToken : undefined,
+          userId: typeof parsed.userId === "number" ? parsed.userId : undefined,
+          updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : ""
+        };
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
         throw new Error("Failed to read stored session file");
       }
     },
 
-    async writeSession(moodleSession: string): Promise<string> {
+    async readSession(): Promise<string | null> {
+      return (await this.readSessionAuth())?.moodleSession ?? null;
+    },
+
+    async writeSession(
+      moodleSession: string,
+      extra?: { mobileToken?: string; privateToken?: string; userId?: number }
+    ): Promise<string> {
       const updatedAt = new Date().toISOString();
+      const payload: SessionFile = {
+        version: 1,
+        moodleSession,
+        ...(extra?.mobileToken ? { mobileToken: extra.mobileToken } : {}),
+        ...(extra?.privateToken ? { privateToken: extra.privateToken } : {}),
+        ...(typeof extra?.userId === "number" ? { userId: extra.userId } : {}),
+        updatedAt
+      };
       if (useRedis && upstashUrl && upstashToken) {
-        await redisCommand(upstashUrl, upstashToken, ["SET", "spectrum:session", encryptSecret(moodleSession)]);
+        await redisCommand(upstashUrl, upstashToken, [
+          "SET",
+          "spectrum:session",
+          encryptSecret(JSON.stringify(payload))
+        ]);
         return updatedAt;
       }
-      const payload: SessionFile = { version: 1, moodleSession, updatedAt };
       await writeJsonAtomic(sessionPath, payload);
       return updatedAt;
     },

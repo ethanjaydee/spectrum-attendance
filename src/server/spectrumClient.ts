@@ -1,7 +1,15 @@
-import { AppError, SPECTRUM_ORIGIN, extractSesskey } from "./parser.js";
+import crypto from "node:crypto";
+import { AppError, SPECTRUM_ORIGIN, extractSesskey, parseMobileLaunchToken } from "./parser.js";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
-const ALLOWED_PATH_PREFIXES = ["/my/", "/course/", "/lib/ajax/service.php", "/mod/attendance/"];
+const ALLOWED_PATH_PREFIXES = [
+  "/my/",
+  "/course/",
+  "/lib/ajax/service.php",
+  "/mod/attendance/",
+  "/admin/tool/mobile/",
+  "/webservice/rest/server.php"
+];
 
 export function validateSpectrumUrl(
   rawUrl: string,
@@ -265,6 +273,142 @@ export function createSpectrumClient(fetchImpl: typeof fetch = fetch) {
         1
       );
       return res.body;
+    },
+
+    async fetchAttendanceAllSessionsPage(token: string, attendanceUrl: string): Promise<string> {
+      const url = validateSpectrumUrl(attendanceUrl, ["/mod/attendance/view.php"]);
+      url.searchParams.set("view", "5");
+      const res = await sendRequest(token, url, { method: "GET" }, 2);
+      assertAuthenticatedHtml(res.body);
+      return res.body;
+    },
+
+    async callMobileWs(
+      mobileToken: string,
+      wsfunction: string,
+      params: Record<string, string | number> = {}
+    ): Promise<unknown> {
+      const url = validateSpectrumUrl(`${SPECTRUM_ORIGIN}/webservice/rest/server.php`, [
+        "/webservice/rest/server.php"
+      ]);
+      const form = new URLSearchParams({
+        wstoken: mobileToken,
+        wsfunction,
+        moodlewsrestformat: "json"
+      });
+      for (const [k, v] of Object.entries(params)) {
+        form.set(k, String(v));
+      }
+      const res = await fetchImpl(url.href, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+        redirect: "manual",
+        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS)
+      });
+      if (!res.ok) {
+        throw new AppError("UPSTREAM_ERROR", `SPeCTRUM webservice returned HTTP ${res.status}`, 502);
+      }
+      const payload = (await res.json()) as { exception?: string; errorcode?: string; message?: string };
+      if (payload && typeof payload === "object" && payload.exception) {
+        if (payload.errorcode === "invalidtoken" || payload.errorcode === "accessexception") {
+          throw new AppError("SESSION_EXPIRED", "SPeCTRUM mobile token expired or was rejected", 401);
+        }
+        throw new AppError("UPSTREAM_ERROR", payload.message ?? "SPeCTRUM webservice error", 502);
+      }
+      return payload;
+    },
+
+    async exchangeMobileToken(
+      moodleSession: string
+    ): Promise<{ mobileToken: string; privateToken?: string; userId?: number } | null> {
+      try {
+        const passport = crypto.randomBytes(16).toString("hex");
+        const url = validateSpectrumUrl(
+          `${SPECTRUM_ORIGIN}/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=${passport}`,
+          ["/admin/tool/mobile/"]
+        );
+        const res = await fetchImpl(url.href, {
+          method: "GET",
+          headers: { Cookie: `MoodleSession=${moodleSession}` },
+          redirect: "manual",
+          signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS)
+        });
+        const location = res.headers.get("location") ?? "";
+        const parsed = parseMobileLaunchToken(location || (await res.text()));
+        if (!parsed) return null;
+        let userId: number | undefined;
+        try {
+          const info = (await this.callMobileWs(
+            parsed.mobileToken,
+            "core_webservice_get_site_info"
+          )) as { userid?: number };
+          if (typeof info?.userid === "number") userId = info.userid;
+        } catch {
+          // still return token even if site info call fails
+        }
+        return { mobileToken: parsed.mobileToken, privateToken: parsed.privateToken, userId };
+      } catch {
+        return null;
+      }
+    },
+
+    async refreshMoodleSessionFromMobileToken(
+      mobileToken: string,
+      privateToken: string,
+      userId: number
+    ): Promise<string | null> {
+      try {
+        const result = (await this.callMobileWs(mobileToken, "tool_mobile_get_autologin_key", {
+          privatetoken: privateToken
+        })) as { key?: string; autologinurl?: string };
+        if (!result?.key || !result?.autologinurl) return null;
+        const autoUrl = validateSpectrumUrl(result.autologinurl, ["/admin/tool/mobile/"]);
+        autoUrl.searchParams.set("userid", String(userId));
+        autoUrl.searchParams.set("key", result.key);
+        const res = await fetchImpl(autoUrl.href, {
+          method: "GET",
+          redirect: "manual",
+          signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS)
+        });
+        const getSetCookie = (res.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+        const cookies = typeof getSetCookie === "function"
+          ? getSetCookie.call(res.headers)
+          : [res.headers.get("set-cookie") ?? ""];
+        for (const header of cookies) {
+          const match = /MoodleSession=([^;\s]+)/.exec(header);
+          if (match?.[1]) return match[1];
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+
+    async fetchUserCourseGroups(
+      mobileToken: string,
+      userId: number,
+      courseIds: number[]
+    ): Promise<Map<number, string[]>> {
+      const groupsByCourse = new Map<number, string[]>();
+      await mapWithConcurrency(courseIds, 3, async (courseId) => {
+        try {
+          const payload = (await this.callMobileWs(
+            mobileToken,
+            "core_group_get_course_user_groups",
+            { courseid: courseId, userid: userId }
+          )) as { groups?: Array<{ name?: string }> };
+          const names = (payload?.groups ?? [])
+            .map((g) => (typeof g.name === "string" ? g.name.trim() : ""))
+            .filter(Boolean);
+          if (names.length > 0) {
+            groupsByCourse.set(courseId, names);
+          }
+        } catch {
+          // ignore per-course group lookup failures
+        }
+      });
+      return groupsByCourse;
     }
   };
 }

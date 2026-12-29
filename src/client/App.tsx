@@ -40,6 +40,7 @@ import {
   startRemoteLogin,
   submitAttendance,
   syncCourses,
+  syncTimetableFromSpectrum,
   testWebhook
 } from "./api";
 import { AttendanceList } from "./components/AttendanceList";
@@ -493,6 +494,25 @@ export function App() {
     setCourses(res.data.courses);
     setSyncWarnings(res.data.warnings);
     setFilteredOutCourses(res.data.filteredOut ?? []);
+    const refreshedMaya = await getMaya();
+    if (refreshedMaya.ok) setMaya(refreshedMaya.data);
+  }
+
+  async function handleSyncTimetableFromSpectrum(): Promise<void> {
+    setMayaBusy(true);
+    setMayaError(null);
+    const res = await syncTimetableFromSpectrum();
+    setMayaBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") setAuth({ authRequired: true, authenticated: false });
+      else if (res.error.code === "SESSION_EXPIRED" || res.error.code === "SESSION_MISSING") {
+        markSessionExpired(res.error.message);
+      } else {
+        setMayaError(res.error.message);
+      }
+      return;
+    }
+    setMaya(res.data);
   }
 
   async function handleRestoreCourse(course: CourseEntry): Promise<void> {
@@ -1075,12 +1095,12 @@ export function App() {
               <TimetablePanel
                 timetable={maya}
                 busy={mayaBusy}
-                remoteLoginAvailable={remoteLoginAvailable}
-                remoteBusy={remoteBusy}
+                sessionReady={sessionReady}
+                courseCount={courses.length}
                 error={mayaError}
                 onSaveSlots={handleSaveMayaSlots}
                 onClear={handleClearMaya}
-                onSyncFromMaya={() => handleStartRemoteLogin("maya")}
+                onSyncFromSpectrum={handleSyncTimetableFromSpectrum}
               />
             ) : activeTab === "tasks" ? (
               <TasksPanel

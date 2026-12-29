@@ -56,7 +56,14 @@ export function SessionBar({
         <h2 id="session-heading" className={styles.panelTitle}>
           Session
         </h2>
-        <span className={`${styles.statusChip} ${chipClass}`}>{chipLabel}</span>
+        <div className={styles.statusInline}>
+          {status.mobileTokenConfigured && (
+            <span className={`${styles.quietTag} ${styles.tagAccent}`} title="Auto-refreshes expired MoodleSession cookies">
+              Mobile token
+            </span>
+          )}
+          <span className={`${styles.statusChip} ${chipClass}`}>{chipLabel}</span>
+        </div>
       </div>
 
       <p className={styles.helperText}>

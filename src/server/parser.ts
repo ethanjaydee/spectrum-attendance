@@ -4,6 +4,7 @@ import type {
   ApiErrorCode,
   AttendanceStatusOption,
   CourseEntry,
+  DayOfWeek,
   MayaTimetableSlot,
   UpcomingTask
 } from "../shared/types.js";
@@ -450,6 +451,39 @@ export function extractOccTokens(text: string): string[] {
   return tokens;
 }
 
+export function filterCoursesByOccMap(
+  syncedCourses: CourseEntry[],
+  occByCourse: Map<string, Set<string>>
+): { kept: CourseEntry[]; filteredOut: CourseEntry[] } {
+  if (occByCourse.size === 0) {
+    return { kept: syncedCourses, filteredOut: [] };
+  }
+
+  const kept: CourseEntry[] = [];
+  const filteredOut: CourseEntry[] = [];
+
+  for (const course of syncedCourses) {
+    const code = extractCourseCode(course.courseName);
+    if (!code) {
+      filteredOut.push(course);
+      continue;
+    }
+    const allowedOccs = occByCourse.get(code);
+    if (!allowedOccs) {
+      filteredOut.push(course);
+      continue;
+    }
+    const occTokens = extractOccTokens(course.courseName);
+    if (occTokens.length === 0 || allowedOccs.size === 0 || occTokens.some((token) => allowedOccs.has(token))) {
+      kept.push(course);
+    } else {
+      filteredOut.push(course);
+    }
+  }
+
+  return { kept, filteredOut };
+}
+
 export function filterCoursesByMaya(
   syncedCourses: CourseEntry[],
   slots: MayaTimetableSlot[]
@@ -471,27 +505,95 @@ export function filterCoursesByMaya(
     if (normOcc) occs.add(normOcc);
   }
 
-  const kept: CourseEntry[] = [];
-  const filteredOut: CourseEntry[] = [];
+  return filterCoursesByOccMap(syncedCourses, byCourse);
+}
 
-  for (const course of syncedCourses) {
-    const code = extractCourseCode(course.courseName);
-    if (!code) {
-      filteredOut.push(course);
-      continue;
-    }
-    const allowedOccs = byCourse.get(code);
-    if (!allowedOccs) {
-      filteredOut.push(course);
-      continue;
-    }
-    const occTokens = extractOccTokens(course.courseName);
-    if (occTokens.length === 0 || occTokens.some((token) => allowedOccs.has(token))) {
-      kept.push(course);
-    } else {
-      filteredOut.push(course);
-    }
+export function parseMobileLaunchToken(
+  locationOrHtml: string
+): { mobileToken: string; privateToken?: string } | null {
+  const match = /moodlemobile:\/\/token=([A-Za-z0-9+/=_-]+)/i.exec(locationOrHtml);
+  if (!match?.[1]) return null;
+  let decoded: string;
+  try {
+    decoded = Buffer.from(decodeURIComponent(match[1]), "base64").toString("utf8");
+  } catch {
+    return null;
   }
+  const parts = decoded.split(":::");
+  const mobileToken = parts[1]?.trim() ?? "";
+  if (!mobileToken) return null;
+  const privateToken = parts[2]?.trim() || undefined;
+  return { mobileToken, privateToken };
+}
 
-  return { kept, filteredOut };
+function to24Hour(hourRaw: string, minRaw: string, meridiem?: string): string {
+  let hour = Number(hourRaw);
+  const minute = Number(minRaw);
+  if (!Number.isFinite(hour) || !Number.isFinite(minute) || minute < 0 || minute > 59) {
+    return "";
+  }
+  if (meridiem) {
+    const m = meridiem.toLowerCase();
+    if (m === "pm" && hour < 12) hour += 12;
+    if (m === "am" && hour === 12) hour = 0;
+  }
+  if (hour < 0 || hour > 23) return "";
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+export function parseAttendanceSchedule(
+  html: string,
+  courseName: string,
+  defaultOcc?: string
+): MayaTimetableSlot[] {
+  const courseCode = extractCourseCode(courseName);
+  if (!courseCode) return [];
+
+  const occ = extractOccTokens(courseName)[0] ?? (defaultOcc ? normalizeOcc(defaultOcc) : "All");
+  const defaultType = /\b(Lecture|Tutorial|Lab|Practical|Seminar)\b/i.exec(courseName)?.[1];
+  const $ = cheerio.load(html);
+  const seen = new Set<string>();
+  const slots: MayaTimetableSlot[] = [];
+
+  const timeRangeRe =
+    /\b(\d{1,2})[:.](\d{2})\s*(am|pm)?\s*[-–to]+\s*(\d{1,2})[:.](\d{2})\s*(am|pm)?\b/i;
+  const dayRe = /\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?\b/i;
+
+  $("table tr").each((_, row) => {
+    const rowText = $(row)
+      .find("td, th")
+      .toArray()
+      .map((cell) => $(cell).text().replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .join(" ");
+    if (!rowText) return;
+    const dayMatch = dayRe.exec(rowText);
+    const timeMatch = timeRangeRe.exec(rowText);
+    if (!dayMatch?.[1] || !timeMatch) return;
+
+    const rawDay = dayMatch[1];
+    const day = (rawDay.charAt(0).toUpperCase() + rawDay.slice(1, 3).toLowerCase()) as DayOfWeek;
+    const startMeridiem = timeMatch[3] || (timeMatch[6] && Number(timeMatch[1]) < Number(timeMatch[4]) ? timeMatch[6] : undefined);
+    const endMeridiem = timeMatch[6];
+    const startTime = to24Hour(timeMatch[1] ?? "", timeMatch[2] ?? "", startMeridiem);
+    const endTime = to24Hour(timeMatch[4] ?? "", timeMatch[5] ?? "", endMeridiem);
+    if (!startTime || !endTime || startTime === endTime) return;
+
+    const id = `${courseCode}|${day}|${startTime}|${endTime}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+
+    const rowType = /\b(Lecture|Tutorial|Lab|Practical|Seminar)\b/i.exec(rowText)?.[1];
+    slots.push({
+      id,
+      courseCode,
+      occ,
+      day,
+      startTime,
+      endTime,
+      activityType: rowType ?? defaultType
+    });
+  });
+
+  return slots;
 }
