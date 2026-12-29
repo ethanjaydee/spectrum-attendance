@@ -699,19 +699,26 @@ export function createRequestHandler(options: ServerOptions = {}) {
         const warnings: string[] = [];
         const { sesskey, html } = await spectrum.fetchDashboard(token);
 
-        let discoveredCourses = parseEnrolledCourses(html);
-        if (discoveredCourses.length === 0 && sesskey) {
+        const courseMap = new Map<string, { courseName: string; courseUrl: string }>();
+        for (const course of parseEnrolledCourses(html)) {
+          courseMap.set(course.courseUrl, course);
+        }
+
+        if (sesskey) {
           try {
             const ajaxJson = await spectrum.fetchEnrolledCoursesAjax(token, sesskey);
-            discoveredCourses = parseEnrolledCourses(ajaxJson);
+            for (const course of parseEnrolledCourses(ajaxJson)) {
+              courseMap.set(course.courseUrl, course);
+            }
           } catch (err) {
             if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
             warnings.push(
-              err instanceof Error ? `Course AJAX fallback failed: ${err.message}` : "Course AJAX fallback failed"
+              err instanceof Error ? `Course AJAX sync failed: ${err.message}` : "Course AJAX sync failed"
             );
           }
         }
 
+        const discoveredCourses = [...courseMap.values()];
         if (discoveredCourses.length === 0) {
           throw new AppError(
             "PARSE_ERROR",
@@ -723,7 +730,15 @@ export function createRequestHandler(options: ServerOptions = {}) {
         const scanned = await mapWithConcurrency(discoveredCourses, UPSTREAM_CONCURRENCY, async (course) => {
           try {
             const courseHtml = await spectrum.fetchCoursePage(token, course.courseUrl);
-            return parseCourseAttendanceLinks(courseHtml, course);
+            const links = parseCourseAttendanceLinks(courseHtml, course);
+            if (links.length > 0) return links;
+            try {
+              const indexHtml = await spectrum.fetchCourseAttendanceIndex(token, course.courseUrl);
+              return parseCourseAttendanceLinks(indexHtml, course);
+            } catch (err) {
+              if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
+              return links;
+            }
           } catch (err) {
             if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
             warnings.push(`Skipped ${course.courseName}: ${err instanceof Error ? err.message : "parse error"}`);

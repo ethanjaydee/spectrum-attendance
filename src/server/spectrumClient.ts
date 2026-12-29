@@ -194,6 +194,20 @@ export function createSpectrumClient(fetchImpl: typeof fetch = fetch) {
       return res.body;
     },
 
+    async fetchCourseAttendanceIndex(token: string, courseUrl: string): Promise<string> {
+      const courseId = new URL(courseUrl).searchParams.get("id");
+      if (!courseId || !/^\d+$/.test(courseId)) {
+        throw new AppError("VALIDATION_ERROR", "Invalid course ID for attendance index lookup", 400);
+      }
+      const url = validateSpectrumUrl(
+        `${SPECTRUM_ORIGIN}/mod/attendance/index.php?id=${courseId}`,
+        ["/mod/attendance/index.php"]
+      );
+      const res = await sendRequest(token, url, { method: "GET" }, 2);
+      assertAuthenticatedHtml(res.body);
+      return res.body;
+    },
+
     async fetchAttendancePage(token: string, attendanceUrl: string): Promise<string> {
       const url = validateSpectrumUrl(attendanceUrl, ["/mod/attendance/view.php"]);
       const res = await sendRequest(token, url, { method: "GET" }, 2);

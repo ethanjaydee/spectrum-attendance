@@ -25,17 +25,17 @@ export function SessionBar({
 }: SessionBarProps) {
   const [input, setInput] = useState("");
 
-  const statusLabel = !status.configured
-    ? "Not set"
+  const chipLabel = !status.configured
+    ? "NONE"
     : status.valid
-      ? "Valid"
-      : "Expired";
+      ? "READY"
+      : "EXPIRED";
 
-  const dotClass = !status.configured
-    ? styles.dotMuted
+  const chipClass = !status.configured
+    ? styles.statusChipMuted
     : status.valid
-      ? styles.dotPositive
-      : styles.dotNegative;
+      ? styles.statusChipReady
+      : styles.statusChipWarn;
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -56,10 +56,7 @@ export function SessionBar({
         <h2 id="session-heading" className={styles.panelTitle}>
           Session
         </h2>
-        <span className={styles.statusInline}>
-          <span className={`${styles.dot} ${dotClass}`} />
-          <span className={styles.monoMeta}>{statusLabel}</span>
-        </span>
+        <span className={`${styles.statusChip} ${chipClass}`}>{chipLabel}</span>
       </div>
 
       <p className={styles.helperText}>
@@ -81,38 +78,36 @@ export function SessionBar({
           disabled={busy}
           className={styles.input}
         />
-        <div className={styles.buttonGroup}>
-          <button
-            type="submit"
-            disabled={busy || !input.trim()}
-            className={styles.buttonPrimary}
-          >
-            {busy ? "Verifying" : "Save and verify"}
-          </button>
-          {status.configured && (
-            <>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void onVerify()}
-                className={styles.buttonSecondary}
-              >
-                <IconRefresh size={16} />
-                <span>Check</span>
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void onClear()}
-                className={styles.buttonSecondary}
-                aria-label="Clear stored session cookie"
-              >
-                <IconTrash size={16} />
-                <span>Clear</span>
-              </button>
-            </>
-          )}
-        </div>
+        <button
+          type="submit"
+          disabled={busy || !input.trim()}
+          className={styles.buttonPrimary}
+        >
+          {busy ? "Verifying" : "Save and verify"}
+        </button>
+        {status.configured && (
+          <div className={styles.buttonPair}>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onVerify()}
+              className={styles.buttonSecondary}
+            >
+              <IconRefresh size={16} />
+              <span>Check</span>
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onClear()}
+              className={styles.buttonSecondary}
+              aria-label="Clear stored session cookie"
+            >
+              <IconTrash size={16} />
+              <span>Clear</span>
+            </button>
+          </div>
+        )}
       </form>
 
       {busy && (

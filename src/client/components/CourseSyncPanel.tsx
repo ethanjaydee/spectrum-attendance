@@ -67,7 +67,7 @@ export function CourseSyncPanel({
         Sync reads Attendance links from SPeCTRUM. Manual URLs stay intact across syncs.
       </p>
 
-      <div className={styles.buttonGroup}>
+      <div className={styles.buttonPair}>
         <button
           type="button"
           disabled={busy || !sessionReady}
@@ -75,15 +75,15 @@ export function CourseSyncPanel({
           className={styles.buttonSecondary}
         >
           <IconSync size={16} className={busy ? styles.spinIcon : undefined} />
-          <span>{busy ? "Syncing" : "Sync courses"}</span>
+          <span>{busy ? "Syncing" : "Sync"}</span>
         </button>
         <button
           type="button"
           onClick={() => setEditorOpen((prev) => !prev)}
-          className={styles.buttonGhost}
+          className={styles.buttonSecondary}
           aria-expanded={editorOpen}
         >
-          {editorOpen ? "Hide list" : "Edit manually"}
+          {editorOpen ? "Hide list" : `Manage (${courses.length})`}
         </button>
       </div>
 
@@ -126,20 +126,21 @@ export function CourseSyncPanel({
                 <li key={course.attendanceUrl} className={styles.courseListItem}>
                   <div className={styles.courseListText}>
                     <div className={styles.courseListTitleRow}>
-                      <span className={styles.courseListName}>{course.courseName}</span>
+                      <span className={styles.courseListName} title={course.courseName}>
+                        {course.courseName}
+                      </span>
                       <span className={styles.quietTag}>{course.source}</span>
                     </div>
-                    <div className={styles.courseUrl}>{course.attendanceUrl}</div>
                   </div>
                   <button
                     type="button"
                     disabled={busy}
                     onClick={() => void handleRemove(course.attendanceUrl)}
-                    className={styles.buttonSmall}
+                    className={styles.iconButton}
                     aria-label={`Remove ${course.courseName}`}
+                    title="Remove course"
                   >
                     <IconTrash size={16} />
-                    <span>Remove</span>
                   </button>
                 </li>
               ))}

@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import type {
   AttendanceStatusOption,
   CourseAttendanceResult,
+  CourseEntry,
   OpenSession
 } from "../../shared/types";
 import { IconAlert, IconCheck, IconExternalLink, IconRefresh } from "./Icons";
@@ -156,22 +157,22 @@ function SessionForm({ session, submitting, outcome, onSubmitSession }: SessionF
 }
 
 interface AttendanceListProps {
+  courses: CourseEntry[];
   results: CourseAttendanceResult[];
   lastCheckedAt: string | null;
   busy: boolean;
   sessionReady: boolean;
-  courseCount: number;
   error: string | null;
   onRefresh: () => Promise<void>;
   onSubmit: (submitUrl: string, statusId: string, password?: string) => Promise<SubmitOutcome>;
 }
 
 export function AttendanceList({
+  courses,
   results,
   lastCheckedAt,
   busy,
   sessionReady,
-  courseCount,
   error,
   onRefresh,
   onSubmit
@@ -219,6 +220,8 @@ export function AttendanceList({
     }
     setBulkBusy(false);
   }
+
+  const courseCount = courses.length;
 
   return (
     <section className={styles.panel} aria-labelledby="attendance-heading">
@@ -324,13 +327,32 @@ export function AttendanceList({
           </p>
         </div>
       ) : results.length === 0 ? (
-        <div className={styles.emptyState}>
-          <p className={styles.emptyTitle}>
-            Ready to check {courseCount} {courseCount === 1 ? "course" : "courses"}
-          </p>
-          <p className={styles.metaText}>
-            Run Refresh attendance to look for open submission windows
-          </p>
+        <div className={styles.trackedOverview}>
+          <div className={styles.trackedOverviewBar}>
+            <span className={styles.monoMeta}>
+              {courseCount} TRACKED {courseCount === 1 ? "COURSE" : "COURSES"}
+            </span>
+            <span className={styles.metaText}>Run Refresh attendance to scan live windows</span>
+          </div>
+          <div className={styles.trackedPreviewGrid}>
+            {courses.map((course) => (
+              <a
+                key={course.attendanceUrl}
+                href={course.attendanceUrl}
+                target="_blank"
+                rel="noreferrer"
+                className={styles.trackedPreviewCard}
+              >
+                <span className={styles.trackedPreviewTitle}>{course.courseName}</span>
+                <span className={styles.trackedPreviewMeta}>
+                  <span className={styles.monoMeta}>{course.source}</span>
+                  <span className={styles.trackedPreviewLink}>
+                    SPeCTRUM <IconExternalLink size={14} />
+                  </span>
+                </span>
+              </a>
+            ))}
+          </div>
         </div>
       ) : (
         <div className={styles.resultList}>

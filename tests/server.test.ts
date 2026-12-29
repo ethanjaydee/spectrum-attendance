@@ -132,21 +132,67 @@ describe("local proxy server", () => {
 
     const dashHtml = await readFixture("dashboard.html");
     const courseHtml = await readFixture("course-page.html");
+    const emptyAuthHtml =
+      '<html><script>var M={};M.cfg={"sesskey":"abc"};</script><div class="usermenu"></div></html>';
     fetchMock
       .mockResolvedValueOnce(new Response(dashHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify([{ error: false, data: { courses: [] } }]), { status: 200 }))
       .mockResolvedValueOnce(new Response(courseHtml, { status: 200 }))
-      .mockResolvedValueOnce(
-        new Response(
-          '<html><script>var M={};M.cfg={"sesskey":"abc"};</script><div class="usermenu"></div></html>',
-          { status: 200 }
-        )
-      );
+      .mockResolvedValueOnce(new Response(emptyAuthHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(emptyAuthHtml, { status: 200 }));
 
     const syncRes = await fetch(`${baseUrl}/api/courses/sync`, { method: "POST" });
     const payload = (await syncRes.json()) as { ok: true; data: { courses: Array<{ source: string; attendanceUrl: string }> } };
     expect(syncRes.status).toBe(200);
     expect(payload.data.courses.some((c) => c.source === "manual" && c.attendanceUrl.endsWith("id=999999"))).toBe(true);
     expect(payload.data.courses.some((c) => c.source === "synced" && c.attendanceUrl.endsWith("id=123456"))).toBe(true);
+  });
+
+  it("merges AJAX enrolled courses and falls back to /mod/attendance/index.php", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("valid-token");
+    const dashHtml = await readFixture("dashboard.html");
+    const courseHtml = await readFixture("course-page.html");
+    const emptyAuthHtml =
+      '<html><script>var M={};M.cfg={"sesskey":"abc"};</script><div class="usermenu"></div></html>';
+    const indexHtml =
+      '<html><script>var M={};M.cfg={"sesskey":"abc"};</script><div class="usermenu"></div><a href="https://spectrum.um.edu.my/mod/attendance/view.php?id=888888">Attendance</a></html>';
+    const ajaxCourses = JSON.stringify([
+      {
+        error: false,
+        data: {
+          courses: [
+            {
+              id: 7777,
+              fullname: "Philosophy and Current Affairs",
+              viewurl: "https://spectrum.um.edu.my/course/view.php?id=7777"
+            }
+          ]
+        }
+      }
+    ]);
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/my/")) return new Response(dashHtml, { status: 200 });
+      if (url.includes("/lib/ajax/service.php")) return new Response(ajaxCourses, { status: 200 });
+      if (url.includes("/course/view.php?id=9876")) return new Response(courseHtml, { status: 200 });
+      if (url.includes("/mod/attendance/index.php?id=7777")) return new Response(indexHtml, { status: 200 });
+      return new Response(emptyAuthHtml, { status: 200 });
+    });
+
+    const syncRes = await fetch(`${baseUrl}/api/courses/sync`, { method: "POST" });
+    const payload = (await syncRes.json()) as {
+      ok: true;
+      data: { courses: Array<{ courseName: string; attendanceUrl: string }> };
+    };
+    expect(syncRes.status).toBe(200);
+    expect(
+      payload.data.courses.some(
+        (c) => c.courseName === "Philosophy and Current Affairs" && c.attendanceUrl.endsWith("id=888888")
+      )
+    ).toBe(true);
+    expect(payload.data.courses.some((c) => c.attendanceUrl.endsWith("id=123456"))).toBe(true);
   });
 
   it("follows allowlisted course redirects and skips non-allowlisted redirects with a warning during sync", async () => {
@@ -165,6 +211,7 @@ describe("local proxy server", () => {
     const courseHtml = await readFixture("course-page.html");
     fetchMock
       .mockResolvedValueOnce(new Response(dashHtml, { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify([{ error: false, data: { courses: [] } }]), { status: 200 }))
       .mockResolvedValueOnce(
         new Response(null, {
           status: 303,

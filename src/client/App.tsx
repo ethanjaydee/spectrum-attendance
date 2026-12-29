@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import type {
   AuthStatus,
   CourseAttendanceResult,
@@ -27,7 +27,7 @@ import {
 } from "./api";
 import { AttendanceList } from "./components/AttendanceList";
 import { CourseSyncPanel } from "./components/CourseSyncPanel";
-import { BrandMark, IconAlert, IconRefresh } from "./components/Icons";
+import { BrandMark, IconAlert } from "./components/Icons";
 import { LandingPage } from "./components/LandingPage";
 import { SessionBar } from "./components/SessionBar";
 import { WebhookPanel } from "./components/WebhookPanel";
@@ -41,6 +41,7 @@ function readViewFromHash(): ViewMode {
 
 export function App() {
   const [view, setView] = useState<ViewMode>(() => readViewFromHash());
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const [auth, setAuth] = useState<AuthStatus>({ authRequired: false, authenticated: true });
   const [authLoaded, setAuthLoaded] = useState(false);
   const [secretInput, setSecretInput] = useState("");
@@ -89,6 +90,31 @@ export function App() {
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
+
+  // Scroll-linked reading progress hairline on the sticky navbar
+  useEffect(() => {
+    const shell = shellRef.current;
+    if (!shell) return;
+    let raf = 0;
+    const update = () => {
+      raf = 0;
+      const doc = document.documentElement;
+      const maxScroll = Math.max(0, doc.scrollHeight - window.innerHeight);
+      const progress = maxScroll > 0 ? Math.min(1, Math.max(0, window.scrollY / maxScroll)) : 0;
+      shell.style.setProperty("--scroll-progress", progress.toFixed(4));
+    };
+    const onScroll = () => {
+      if (!raf) raf = window.requestAnimationFrame(update);
+    };
+    update();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [view]);
 
   const loadProtectedState = useCallback(async () => {
     const [sessRes, coursesRes, webhookRes] = await Promise.all([
@@ -338,11 +364,31 @@ export function App() {
   const locked = auth.authRequired && !auth.authenticated;
   const sessionReady = !locked && session.configured && session.valid;
   const openSessionCount = results.reduce((sum, item) => sum + item.openSessions.length, 0);
-  const surfaceClass = view === "overview" ? styles.surfaceWarm : styles.surfaceGraphite;
+
+  const navChipLabel = locked
+    ? "LOCKED"
+    : !session.configured
+      ? "NO COOKIE"
+      : session.valid
+        ? "READY"
+        : "EXPIRED";
+
+  const navChipClass = locked || !session.configured
+    ? styles.statusChipMuted
+    : session.valid
+      ? styles.statusChipReady
+      : styles.statusChipWarn;
+
+  const sessionCardMeta = session.checkedAt
+    ? `Verified ${new Date(session.checkedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+    : session.configured && session.valid
+      ? "Cookie saved"
+      : "Paste cookie in Session";
 
   return (
-    <div className={`${styles.appShell} ${surfaceClass}`}>
+    <div ref={shellRef} className={styles.appShell}>
       <header className={styles.navbar}>
+        <div className={styles.scrollProgress} aria-hidden="true" />
         <div className={styles.navInner}>
           <button
             type="button"
@@ -350,7 +396,9 @@ export function App() {
             className={styles.brandButton}
           >
             <BrandMark size={18} />
-            <span className={styles.brandName}>SPeCTRUM Attendance</span>
+            <span className={styles.brandName}>
+              SPeCTRUM<span className={styles.brandSuffix}> Attendance</span>
+            </span>
           </button>
 
           <nav className={styles.navLinks} aria-label="Primary">
@@ -373,27 +421,6 @@ export function App() {
           </nav>
 
           <div className={styles.navRight}>
-            <span className={styles.navStatus}>
-              <span
-                className={`${styles.dot} ${
-                  locked || !session.configured
-                    ? styles.dotMuted
-                    : session.valid
-                      ? styles.dotPositive
-                      : styles.dotNegative
-                }`}
-              />
-              <span className={styles.monoMeta}>
-                {locked
-                  ? "Locked"
-                  : !session.configured
-                    ? "Not set"
-                    : session.valid
-                      ? "Connected"
-                      : "Expired"}
-              </span>
-            </span>
-
             {auth.authRequired && auth.authenticated && view === "dashboard" && (
               <button
                 type="button"
@@ -403,31 +430,19 @@ export function App() {
                 Lock
               </button>
             )}
-
-            {view === "overview" ? (
-              <button
-                type="button"
-                onClick={() => navigate("dashboard")}
-                className={styles.navButton}
-              >
-                Open dashboard
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={locked || attendanceBusy || !sessionReady || courses.length === 0}
-                onClick={() => void handleRefreshAttendance()}
-                className={styles.navButton}
-              >
-                <IconRefresh size={16} className={attendanceBusy ? styles.spinIcon : undefined} />
-                <span>{attendanceBusy ? "Checking" : "Refresh"}</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => navigate("dashboard")}
+              className={`${styles.statusChip} ${navChipClass}`}
+              title="Open attendance dashboard"
+            >
+              {navChipLabel}
+            </button>
           </div>
         </div>
       </header>
 
-      <main className={view === "overview" ? styles.mainLanding : styles.mainDashboard}>
+      <main className={view === "overview" ? styles.mainLandingFull : styles.mainDashboard}>
         {view === "overview" ? (
           <LandingPage
             sessionReady={sessionReady}
@@ -483,26 +498,28 @@ export function App() {
               <h1 className={styles.pageTitle}>Attendance desk</h1>
             </div>
 
-            <div className={styles.summaryRow} aria-label="Attendance summary">
-              <div className={styles.statCard}>
+            <div className={`${styles.summaryRow} ${styles.grid12}`} aria-label="Attendance summary">
+              <div className={`${styles.statCard} ${styles.colSpan4} ${styles.enterHero}`}>
                 <span className={styles.statLabel}>Session</span>
                 <span className={styles.statValue}>
                   {!session.configured ? "Not set" : session.valid ? "Valid" : "Expired"}
                 </span>
-                <span className={styles.statMeta}>
-                  {session.checkedAt
-                    ? `Checked ${new Date(session.checkedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
-                    : "Verify in left panel"}
-                </span>
+                <span className={styles.statMeta}>{sessionCardMeta}</span>
               </div>
-              <div className={styles.statCard}>
+              <div
+                className={`${styles.statCard} ${styles.colSpan4} ${styles.enterHero}`}
+                style={{ animationDelay: "50ms" }}
+              >
                 <span className={styles.statLabel}>Tracked courses</span>
                 <span className={styles.statValue}>{courses.length}</span>
                 <span className={styles.statMeta}>
                   {courses.filter((c) => c.source === "manual").length} manual, {courses.filter((c) => c.source === "synced").length} synced
                 </span>
               </div>
-              <div className={styles.statCard}>
+              <div
+                className={`${styles.statCard} ${styles.colSpan4} ${styles.enterHero}`}
+                style={{ animationDelay: "100ms" }}
+              >
                 <span className={styles.statLabel}>Open sessions</span>
                 <span className={styles.statValue}>
                   {results.length === 0 ? "—" : openSessionCount}
@@ -515,8 +532,8 @@ export function App() {
               </div>
             </div>
 
-            <div className={styles.workspaceGrid}>
-              <aside className={styles.sideRail}>
+            <div className={`${styles.workspaceGrid} ${styles.grid12} ${sessionReady ? styles.mobilePrimaryFirst : ""}`}>
+              <aside className={`${styles.sideRail} ${styles.colSpan4}`}>
                 <SessionBar
                   status={session}
                   needsAttention={!sessionReady && Boolean(sessionError)}
@@ -550,13 +567,13 @@ export function App() {
                 />
               </aside>
 
-              <div className={styles.primaryColumn}>
+              <div className={`${styles.primaryColumn} ${styles.colSpan8}`}>
                 <AttendanceList
+                  courses={courses}
                   results={results}
                   lastCheckedAt={lastCheckedAt}
                   busy={attendanceBusy}
                   sessionReady={sessionReady}
-                  courseCount={courses.length}
                   error={attendanceError}
                   onRefresh={handleRefreshAttendance}
                   onSubmit={handleSubmitAttendance}
