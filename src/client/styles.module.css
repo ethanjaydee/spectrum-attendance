@@ -1809,3 +1809,26 @@ span.statusChip:active {
   background: var(--negative-soft);
   border-color: rgba(185, 28, 28, 0.28);
 }
+
+/* SPeCTRUM connect gate */
+.connectActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.connectDetails {
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+}
+
+.connectSummary {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  cursor: pointer;
+  margin-bottom: 10px;
+}
+
+.connectSummary:hover {
+  color: var(--text-primary);
+}

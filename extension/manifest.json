@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "SPeCTRUM Attendance Sync",
+  "version": "1.0.0",
+  "description": "Syncs your SPeCTRUM MoodleSession cookie to your personal SPeCTRUM Attendance dashboard.",
+  "permissions": ["cookies", "storage"],
+  "host_permissions": [
+    "https://spectrum.um.edu.my/*",
+    "https://*.vercel.app/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://spectrum.um.edu.my/my/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "SPeCTRUM Attendance Sync"
+  }
+}

@@ -81,15 +81,32 @@ function isLocalHostname(hostname: string): boolean {
   return hostname === "127.0.0.1" || hostname === "localhost";
 }
 
-function isAllowedRequestHost(req: http.IncomingMessage, isVercel: boolean): boolean {
+function isExtensionSessionSync(
+  req: http.IncomingMessage,
+  pathname: string,
+  method: string
+): boolean {
+  const origin = req.headers.origin ?? "";
+  return pathname === "/api/session" && method === "PUT" && origin.startsWith("chrome-extension://");
+}
+
+function isAllowedRequestHost(
+  req: http.IncomingMessage,
+  isVercel: boolean,
+  allowExtensionOrigin = false
+): boolean {
   const hostHeader = req.headers.host;
   if (!hostHeader) return false;
   const hostName = getHostname(hostHeader, false);
   if (!hostName) return false;
 
+  const origin = req.headers.origin;
+  if (allowExtensionOrigin && origin?.startsWith("chrome-extension://")) {
+    return isVercel ? true : isLocalHostname(hostName);
+  }
+
   if (!isVercel) {
     if (!isLocalHostname(hostName)) return false;
-    const origin = req.headers.origin;
     if (origin) {
       const originHost = getHostname(origin, true);
       if (!originHost || !isLocalHostname(originHost)) return false;
@@ -97,7 +114,6 @@ function isAllowedRequestHost(req: http.IncomingMessage, isVercel: boolean): boo
     return true;
   }
 
-  const origin = req.headers.origin;
   if (!origin) return true;
   const originHost = getHostname(origin, true);
   if (!originHost) return false;
@@ -679,16 +695,21 @@ export function createRequestHandler(options: ServerOptions = {}) {
     const cronSecret = process.env.CRON_SECRET ?? "";
     const authRequired = isVercel || appSecret.length > 0;
 
-    if (!isAllowedRequestHost(req, isVercel)) {
+    const host = req.headers.host;
+    if (!host) {
       res.writeHead(403, { "Content-Type": "text/plain" });
       res.end("Forbidden host or origin");
       return;
     }
-
-    const host = req.headers.host ?? "127.0.0.1";
     const requestUrl = new URL(req.url ?? "/", `http://${host}`);
     const pathname = requestUrl.pathname;
     const method = req.method ?? "GET";
+
+    if (!isAllowedRequestHost(req, isVercel, isExtensionSessionSync(req, pathname, method))) {
+      res.writeHead(403, { "Content-Type": "text/plain" });
+      res.end("Forbidden host or origin");
+      return;
+    }
 
     try {
       // Fail closed in Vercel production if APP_ACCESS_SECRET is missing or too short
@@ -768,7 +789,12 @@ export function createRequestHandler(options: ServerOptions = {}) {
       // Require authenticated cookie for all other /api/* endpoints when auth is enabled
       if (pathname.startsWith("/api/") && authRequired) {
         const cookies = parseCookies(req.headers.cookie);
-        if (!verifyAuthToken(cookies[AUTH_COOKIE_NAME], appSecret)) {
+        const cookieOk = verifyAuthToken(cookies[AUTH_COOKIE_NAME], appSecret);
+        const bearerOk =
+          pathname === "/api/session" &&
+          method === "PUT" &&
+          safeEqual(req.headers.authorization ?? "", `Bearer ${appSecret}`);
+        if (!cookieOk && !bearerOk) {
           throw new AppError("UNAUTHORIZED", "Authentication required; unlock the desk first", 401);
         }
       }

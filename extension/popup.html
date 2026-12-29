@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SPeCTRUM Attendance Sync</title>
+    <style>
+      :root {
+        --bg: #f7f7f5;
+        --surface: #ffffff;
+        --hairline: rgba(20, 20, 20, 0.12);
+        --text: #141414;
+        --muted: #666666;
+        --accent: #1d3b6e;
+        --accent-hover: #152c52;
+        --positive: #15803d;
+        --negative: #b91c1c;
+      }
+      * { box-sizing: border-box; }
+      body {
+        width: 320px;
+        margin: 0;
+        padding: 16px;
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        font-size: 13px;
+        color: var(--text);
+        background: var(--bg);
+      }
+      h1 {
+        margin: 0 0 4px;
+        font-size: 15px;
+        font-weight: 600;
+      }
+      .subtitle {
+        margin: 0 0 12px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--hairline);
+        border-radius: 8px;
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      label {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 12px;
+        font-weight: 500;
+      }
+      input[type="url"],
+      input[type="password"] {
+        width: 100%;
+        padding: 7px 9px;
+        border: 1px solid var(--hairline);
+        border-radius: 6px;
+        font-size: 12px;
+        background: #fff;
+        color: var(--text);
+      }
+      .checkbox-row {
+        flex-direction: row;
+        align-items: center;
+        gap: 8px;
+        font-weight: 400;
+        color: var(--text);
+      }
+      .actions {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      button,
+      a.btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 7px 10px;
+        border-radius: 6px;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        text-decoration: none;
+        border: 1px solid var(--hairline);
+        background: var(--surface);
+        color: var(--text);
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+        width: 100%;
+      }
+      button.primary:hover { background: var(--accent-hover); }
+      button:disabled { opacity: 0.6; cursor: not-allowed; }
+      #status {
+        margin: 0;
+        font-size: 12px;
+        line-height: 1.4;
+        color: var(--muted);
+      }
+      #status.ok { color: var(--positive); }
+      #status.err { color: var(--negative); }
+    </style>
+  </head>
+  <body>
+    <h1>SPeCTRUM Attendance Sync</h1>
+    <p class="subtitle">Automatically syncs your MoodleSession cookie after login.</p>
+    <div class="card">
+      <label>
+        Dashboard URL
+        <input id="appUrl" type="url" placeholder="https://your-app.vercel.app" />
+      </label>
+      <label>
+        Access Secret (for Vercel)
+        <input id="accessSecret" type="password" autocomplete="off" placeholder="APP_ACCESS_SECRET" />
+      </label>
+      <label class="checkbox-row">
+        <input id="autoSync" type="checkbox" />
+        <span>Auto-sync when SPeCTRUM cookie updates</span>
+      </label>
+      <div class="actions">
+        <button id="saveBtn" type="button">Save</button>
+        <a class="btn" href="https://spectrum.um.edu.my/my/" target="_blank" rel="noreferrer">Open SPeCTRUM</a>
+      </div>
+      <button id="syncBtn" class="primary" type="button">Sync cookie now</button>
+      <p id="status"></p>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

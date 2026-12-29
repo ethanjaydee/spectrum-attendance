@@ -772,4 +772,74 @@ describe("local proxy server", () => {
     expect((await store.readAutoAttend()).enabled).toBe(false);
     expect((await store.readAutoAttend()).recentRuns[0]).toMatchObject({ status: "submitted" });
   });
+
+  it("allows chrome-extension Origin on PUT /api/session with valid Bearer secret on Vercel and blocks other routes", async () => {
+    process.env.VERCEL = "1";
+    process.env.APP_ACCESS_SECRET = "super-long-test-access-secret-12345";
+    const dashHtml = await readFixture("dashboard.html");
+    fetchMock.mockResolvedValueOnce(new Response(dashHtml, { status: 200 }));
+
+    const blockedCourses = await fetch(`${baseUrl}/api/courses`, {
+      headers: {
+        Origin: "chrome-extension://testext123",
+        Authorization: `Bearer ${process.env.APP_ACCESS_SECRET}`
+      }
+    });
+    expect(blockedCourses.status).toBe(403);
+
+    const wrongToken = await fetch(`${baseUrl}/api/session`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "chrome-extension://testext123",
+        Authorization: "Bearer wrong-token"
+      },
+      body: JSON.stringify({ moodleSession: "ext-session-token" })
+    });
+    expect(wrongToken.status).toBe(401);
+
+    const okSync = await fetch(`${baseUrl}/api/session`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "chrome-extension://testext123",
+        Authorization: `Bearer ${process.env.APP_ACCESS_SECRET}`
+      },
+      body: JSON.stringify({ moodleSession: "ext-session-token" })
+    });
+    expect(okSync.status).toBe(200);
+    expect(await okSync.json()).toMatchObject({
+      ok: true,
+      data: { configured: true, valid: true }
+    });
+    const store = createStore(tmpDir);
+    expect(await store.readSession()).toBe("ext-session-token");
+  });
+
+  it("allows chrome-extension Origin on PUT /api/session locally while rejecting evil origins", async () => {
+    const dashHtml = await readFixture("dashboard.html");
+    fetchMock.mockResolvedValueOnce(new Response(dashHtml, { status: 200 }));
+
+    const evilOrigin = await fetch(`${baseUrl}/api/session`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://evil.example"
+      },
+      body: JSON.stringify({ moodleSession: "local-ext-token" })
+    });
+    expect(evilOrigin.status).toBe(403);
+
+    const okLocal = await fetch(`${baseUrl}/api/session`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "chrome-extension://testext123"
+      },
+      body: JSON.stringify({ moodleSession: "local-ext-token" })
+    });
+    expect(okLocal.status).toBe(200);
+    const store = createStore(tmpDir);
+    expect(await store.readSession()).toBe("local-ext-token");
+  });
 });

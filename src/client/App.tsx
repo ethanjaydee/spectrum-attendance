@@ -53,6 +53,8 @@ export function App() {
   const [view, setView] = useState<ViewMode>(() => readViewFromHash());
   const [activeTab, setActiveTab] = useState<DashboardTab>("attendance");
   const shellRef = useRef<HTMLDivElement | null>(null);
+  const loginPopupRef = useRef<Window | null>(null);
+  const [waitingForPopup, setWaitingForPopup] = useState(false);
   const [auth, setAuth] = useState<AuthStatus>({ authRequired: false, authenticated: true });
   const [authLoaded, setAuthLoaded] = useState(false);
   const [secretInput, setSecretInput] = useState("");
@@ -64,6 +66,8 @@ export function App() {
     valid: false,
     checkedAt: null
   });
+  const [sessionLoaded, setSessionLoaded] = useState(false);
+  const [manualCookie, setManualCookie] = useState("");
   const [courses, setCourses] = useState<CourseEntry[]>([]);
   const [syncWarnings, setSyncWarnings] = useState<string[]>([]);
   const [results, setResults] = useState<CourseAttendanceResult[]>([]);
@@ -165,6 +169,7 @@ export function App() {
     else setWebhookError(webhookRes.error.message);
     if (autoRes.ok) setAutoAttend(autoRes.data);
     else setAutoAttendError(autoRes.error.message);
+    setSessionLoaded(true);
   }, []);
 
   useEffect(() => {
@@ -213,6 +218,7 @@ export function App() {
   async function handleLock(): Promise<void> {
     await logout();
     setAuth({ authRequired: true, authenticated: false });
+    setSessionLoaded(false);
     setResults([]);
     setLastCheckedAt(null);
   }
@@ -245,6 +251,64 @@ export function App() {
     if (res.data.configured && !res.data.valid) {
       setSessionError("Stored MoodleSession cookie expired. Paste a fresh value.");
     }
+  }
+
+  async function handleCheckConnection(): Promise<void> {
+    setSessionBusy(true);
+    setSessionError(null);
+    const res = await getSession(false);
+    if (!res.ok) {
+      setSessionBusy(false);
+      if (res.error.code === "UNAUTHORIZED") setAuth({ authRequired: true, authenticated: false });
+      setSessionError(res.error.message);
+      return;
+    }
+    if (!res.data.configured) {
+      setSessionBusy(false);
+      setSession(res.data);
+      setSessionError("No SPeCTRUM session detected yet. Sign in to SPeCTRUM, then check again.");
+      return;
+    }
+    const verified = await getSession(true);
+    setSessionBusy(false);
+    if (!verified.ok) {
+      if (verified.error.code === "UNAUTHORIZED") setAuth({ authRequired: true, authenticated: false });
+      setSessionError(verified.error.message);
+      return;
+    }
+    setSession(verified.data);
+    if (!verified.data.valid) {
+      setSessionError("SPeCTRUM session expired. Sign in again to refresh it.");
+    }
+  }
+
+  async function handleManualConnect(e: FormEvent): Promise<void> {
+    e.preventDefault();
+    const trimmed = manualCookie.trim();
+    if (!trimmed) return;
+    const saved = await handleSaveSession(trimmed);
+    if (saved) setManualCookie("");
+  }
+
+  function handleOpenLoginPopup(): void {
+    const width = 560;
+    const height = 720;
+    const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
+    const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
+    const popup = window.open(
+      "https://spectrum.um.edu.my/my/",
+      "spectrum-login",
+      `popup=yes,width=${width},height=${height},left=${left},top=${top}`
+    );
+    if (!popup) {
+      setSessionError(
+        "Popup blocked by browser. Allow popups for this site or paste MoodleSession manually below."
+      );
+      return;
+    }
+    loginPopupRef.current = popup;
+    setSessionError(null);
+    setWaitingForPopup(true);
   }
 
   async function handleClearSession(): Promise<void> {
@@ -478,6 +542,63 @@ export function App() {
     }
   }, [view, activeTab, sessionReady, tasksLoaded, tasksBusy, handleRefreshTasks]);
 
+  useEffect(() => {
+    if (view !== "dashboard" || locked || !sessionLoaded || sessionReady) return;
+    let cancelled = false;
+    const check = () => {
+      if (document.visibilityState === "hidden") return;
+      void (async () => {
+        const res = await getSession(false);
+        if (cancelled || !res.ok) return;
+        if (res.data.configured && res.data.valid) {
+          setSession(res.data);
+          setSessionError(null);
+        }
+      })();
+    };
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [view, locked, sessionLoaded, sessionReady]);
+
+  useEffect(() => {
+    if (!waitingForPopup || sessionReady) return;
+    let ticks = 0;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      ticks++;
+      if (ticks > 150) {
+        window.clearInterval(timer);
+        setWaitingForPopup(false);
+        return;
+      }
+      const closed = !loginPopupRef.current || loginPopupRef.current.closed;
+      void (async () => {
+        const res = await getSession(session.configured || closed);
+        if (cancelled) return;
+        if (res.ok && res.data.configured && res.data.valid) {
+          loginPopupRef.current?.close();
+          loginPopupRef.current = null;
+          window.focus();
+          setWaitingForPopup(false);
+          setSession(res.data);
+          setSessionError(null);
+        } else if (closed) {
+          loginPopupRef.current = null;
+          setWaitingForPopup(false);
+        }
+      })();
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [waitingForPopup, sessionReady, session.configured]);
+
   const navChipLabel = locked
     ? "LOCKED"
     : !session.configured
@@ -603,6 +724,74 @@ export function App() {
                   <span>{authError}</span>
                 </p>
               )}
+            </section>
+          </div>
+        ) : !sessionLoaded ? (
+          <div className={styles.emptyState}>
+            <p className={styles.metaText}>Checking SPeCTRUM session</p>
+          </div>
+        ) : !sessionReady ? (
+          <div className={styles.authGate}>
+            <section className={styles.panel} aria-labelledby="connect-spectrum-heading">
+              <h1 id="connect-spectrum-heading" className={styles.pageTitle}>
+                {session.configured && !session.valid ? "Reconnect SPeCTRUM" : "Sign in to SPeCTRUM"}
+              </h1>
+              <p className={styles.helperText}>
+                Sign in to SPeCTRUM in your browser to connect your session. With the companion extension installed, it syncs automatically when you return to this tab.
+              </p>
+              <div className={styles.connectActions}>
+                <button
+                  type="button"
+                  onClick={handleOpenLoginPopup}
+                  className={styles.buttonPrimary}
+                >
+                  {waitingForPopup ? "Waiting for sign-in..." : "Sign in to SPeCTRUM"}
+                </button>
+                <button
+                  type="button"
+                  disabled={sessionBusy}
+                  onClick={() => void handleCheckConnection()}
+                  className={styles.buttonSecondary}
+                >
+                  {sessionBusy ? "Checking" : "Check connection"}
+                </button>
+              </div>
+              {waitingForPopup && (
+                <p role="status" className={styles.metaText}>
+                  Complete sign-in in the popup — this page will unlock and close the popup automatically.
+                </p>
+              )}
+              {sessionError && (
+                <p role="alert" className={styles.errorBanner}>
+                  <IconAlert size={16} className={styles.inlineIcon} />
+                  <span>{sessionError}</span>
+                </p>
+              )}
+              <details className={styles.connectDetails}>
+                <summary className={styles.connectSummary}>Or paste MoodleSession manually</summary>
+                <form onSubmit={(e) => void handleManualConnect(e)} className={styles.stackForm}>
+                  <label htmlFor="manual-cookie-input" className={styles.fieldLabel}>
+                    MoodleSession cookie
+                  </label>
+                  <input
+                    id="manual-cookie-input"
+                    type="password"
+                    autoComplete="off"
+                    placeholder="Paste MoodleSession value"
+                    value={manualCookie}
+                    onChange={(e) => setManualCookie(e.target.value)}
+                    disabled={sessionBusy}
+                    className={styles.input}
+                  />
+                  <button
+                    type="submit"
+                    disabled={sessionBusy || !manualCookie.trim()}
+                    className={styles.buttonSecondary}
+                  >
+                    {sessionBusy ? "Saving" : "Save session"}
+                  </button>
+                </form>
+              </details>
             </section>
           </div>
         ) : (
