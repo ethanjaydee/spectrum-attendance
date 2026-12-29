@@ -541,6 +541,99 @@ function to24Hour(hourRaw: string, minRaw: string, meridiem?: string): string {
   return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
 }
 
+const WEEKDAY_NAMES: DayOfWeek[] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH_MAP: Record<string, number> = {
+  jan: 0,
+  feb: 1,
+  mar: 2,
+  apr: 3,
+  may: 4,
+  jun: 5,
+  jul: 6,
+  aug: 7,
+  sep: 8,
+  oct: 9,
+  nov: 10,
+  dec: 11
+};
+
+function extractDayFromText(text: string): DayOfWeek | null {
+  const dayMatch = /\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?\b/i.exec(text);
+  if (dayMatch?.[1]) {
+    const raw = dayMatch[1];
+    return (raw.charAt(0).toUpperCase() + raw.slice(1, 3).toLowerCase()) as DayOfWeek;
+  }
+
+  const monthMatch =
+    /\b(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{2,4})\b/i.exec(
+      text
+    );
+  if (monthMatch?.[1] && monthMatch[2] && monthMatch[3]) {
+    const d = Number(monthMatch[1]);
+    const m = MONTH_MAP[monthMatch[2].slice(0, 3).toLowerCase()];
+    let y = Number(monthMatch[3]);
+    if (y < 100) y += 2000;
+    if (m !== undefined && d >= 1 && d <= 31) {
+      const dt = new Date(Date.UTC(y, m, d));
+      if (dt.getUTCMonth() === m && dt.getUTCDate() === d) {
+        return WEEKDAY_NAMES[dt.getUTCDay()] ?? null;
+      }
+    }
+  }
+
+  const numMatch = /\b(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})\b/.exec(text);
+  if (numMatch?.[1] && numMatch[2] && numMatch[3]) {
+    const d = Number(numMatch[1]);
+    const m = Number(numMatch[2]) - 1;
+    let y = Number(numMatch[3]);
+    if (y < 100) y += 2000;
+    if (m >= 0 && m <= 11 && d >= 1 && d <= 31) {
+      const dt = new Date(Date.UTC(y, m, d));
+      if (dt.getUTCMonth() === m && dt.getUTCDate() === d) {
+        return WEEKDAY_NAMES[dt.getUTCDay()] ?? null;
+      }
+    }
+  }
+
+  return null;
+}
+
+function extractTimeRangeFromText(text: string): { startTime: string; endTime: string } | null {
+  const timeRangeRe =
+    /\b(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\s*(?:-|–|—|\bto\b)\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\b/i;
+  const timeMatch = timeRangeRe.exec(text);
+  if (!timeMatch) return null;
+
+  const hasMinute = Boolean(timeMatch[2] || timeMatch[5]);
+  const hasMeridiem = Boolean(timeMatch[3] || timeMatch[6]);
+  // Guard against plain date/week ranges like "21 - 27"
+  if (!hasMinute && !hasMeridiem) return null;
+
+  const sHourRaw = timeMatch[1] ?? "";
+  const sMinRaw = timeMatch[2] ?? "00";
+  const eHourRaw = timeMatch[4] ?? "";
+  const eMinRaw = timeMatch[5] ?? "00";
+  const sMer = timeMatch[3];
+  const eMer = timeMatch[6];
+
+  const startMeridiem = sMer || (eMer && Number(sHourRaw) < Number(eHourRaw) ? eMer : undefined);
+  let startTime = to24Hour(sHourRaw, sMinRaw, startMeridiem);
+  let endTime = to24Hour(eHourRaw, eMinRaw, eMer);
+  if (!startTime || !endTime) return null;
+
+  if (!sMer && !eMer) {
+    const sh = Number(startTime.slice(0, 2));
+    const eh = Number(endTime.slice(0, 2));
+    // Handle UM afternoon slots written without AM/PM, e.g. "12:00 - 02:00"
+    if (sh >= 8 && eh >= 1 && eh <= 7 && eh < sh) {
+      endTime = `${String(eh + 12).padStart(2, "0")}:${endTime.slice(3)}`;
+    }
+  }
+
+  if (startTime === endTime) return null;
+  return { startTime, endTime };
+}
+
 export function parseAttendanceSchedule(
   html: string,
   courseName: string,
@@ -555,10 +648,6 @@ export function parseAttendanceSchedule(
   const seen = new Set<string>();
   const slots: MayaTimetableSlot[] = [];
 
-  const timeRangeRe =
-    /\b(\d{1,2})[:.](\d{2})\s*(am|pm)?\s*[-–to]+\s*(\d{1,2})[:.](\d{2})\s*(am|pm)?\b/i;
-  const dayRe = /\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?\b/i;
-
   $("table tr").each((_, row) => {
     const rowText = $(row)
       .find("td, th")
@@ -567,19 +656,11 @@ export function parseAttendanceSchedule(
       .filter(Boolean)
       .join(" ");
     if (!rowText) return;
-    const dayMatch = dayRe.exec(rowText);
-    const timeMatch = timeRangeRe.exec(rowText);
-    if (!dayMatch?.[1] || !timeMatch) return;
+    const day = extractDayFromText(rowText);
+    const range = extractTimeRangeFromText(rowText);
+    if (!day || !range) return;
 
-    const rawDay = dayMatch[1];
-    const day = (rawDay.charAt(0).toUpperCase() + rawDay.slice(1, 3).toLowerCase()) as DayOfWeek;
-    const startMeridiem = timeMatch[3] || (timeMatch[6] && Number(timeMatch[1]) < Number(timeMatch[4]) ? timeMatch[6] : undefined);
-    const endMeridiem = timeMatch[6];
-    const startTime = to24Hour(timeMatch[1] ?? "", timeMatch[2] ?? "", startMeridiem);
-    const endTime = to24Hour(timeMatch[4] ?? "", timeMatch[5] ?? "", endMeridiem);
-    if (!startTime || !endTime || startTime === endTime) return;
-
-    const id = `${courseCode}|${day}|${startTime}|${endTime}`;
+    const id = `${courseCode}|${day}|${range.startTime}|${range.endTime}`;
     if (seen.has(id)) return;
     seen.add(id);
 
@@ -589,11 +670,27 @@ export function parseAttendanceSchedule(
       courseCode,
       occ,
       day,
-      startTime,
-      endTime,
+      startTime: range.startTime,
+      endTime: range.endTime,
       activityType: rowType ?? defaultType
     });
   });
+
+  if (slots.length === 0) {
+    const titleDay = extractDayFromText(courseName);
+    const titleRange = extractTimeRangeFromText(courseName);
+    if (titleDay && titleRange) {
+      slots.push({
+        id: `${courseCode}|${titleDay}|${titleRange.startTime}|${titleRange.endTime}`,
+        courseCode,
+        occ,
+        day: titleDay,
+        startTime: titleRange.startTime,
+        endTime: titleRange.endTime,
+        activityType: defaultType
+      });
+    }
+  }
 
   return slots;
 }

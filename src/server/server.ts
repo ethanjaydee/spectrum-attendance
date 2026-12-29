@@ -85,14 +85,15 @@ async function extractTimetableFromCourses(
 ): Promise<MayaTimetableSlot[]> {
   const limited = courses.slice(0, 15);
   const lists = await mapWithConcurrency(limited, UPSTREAM_CONCURRENCY, async (course) => {
+    const code = extractCourseCode(course.courseName);
+    const defaultOcc = code ? [...(occByCourse.get(code) ?? [])][0] : undefined;
     try {
       const html = await spectrum.fetchAttendanceAllSessionsPage(token, course.attendanceUrl);
-      const code = extractCourseCode(course.courseName);
-      const defaultOcc = code ? [...(occByCourse.get(code) ?? [])][0] : undefined;
-      return parseAttendanceSchedule(html, course.courseName, defaultOcc);
+      const parsed = parseAttendanceSchedule(html, course.courseName, defaultOcc);
+      return parsed.length > 0 ? parsed : parseAttendanceSchedule("", course.courseName, defaultOcc);
     } catch (err) {
       if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
-      return [] as MayaTimetableSlot[];
+      return parseAttendanceSchedule("", course.courseName, defaultOcc);
     }
   });
   const seen = new Set<string>();

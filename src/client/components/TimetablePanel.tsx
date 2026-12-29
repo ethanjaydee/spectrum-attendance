@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import type { DayOfWeek, MayaTimetable, MayaTimetableSlot } from "../../shared/types";
-import { IconAlert, IconPlus, IconTrash } from "./Icons";
+import { IconAlert, IconCheck, IconPlus, IconTrash } from "./Icons";
 import styles from "../styles.module.css";
 
 const DAYS: DayOfWeek[] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -17,6 +17,7 @@ interface TimetablePanelProps {
   sessionReady?: boolean;
   courseCount?: number;
   error: string | null;
+  notice?: string | null;
   onSaveSlots: (slots: MayaTimetableSlot[]) => Promise<boolean>;
   onClear: () => Promise<void>;
   onSyncFromSpectrum?: () => Promise<void>;
@@ -28,6 +29,7 @@ export function TimetablePanel({
   sessionReady = false,
   courseCount = 0,
   error,
+  notice = null,
   onSaveSlots,
   onClear,
   onSyncFromSpectrum
@@ -131,6 +133,13 @@ export function TimetablePanel({
         <p role="alert" className={styles.errorBanner}>
           <IconAlert size={16} className={styles.inlineIcon} />
           <span>{error}</span>
+        </p>
+      )}
+
+      {notice && (
+        <p role="status" className={styles.successBanner}>
+          <IconCheck size={16} className={styles.inlineIcon} />
+          <span>{notice}</span>
         </p>
       )}
 

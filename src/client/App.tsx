@@ -91,6 +91,7 @@ export function App() {
   const [maya, setMaya] = useState<MayaTimetable>({ slots: [], syncedAt: null });
   const [mayaBusy, setMayaBusy] = useState(false);
   const [mayaError, setMayaError] = useState<string | null>(null);
+  const [mayaNotice, setMayaNotice] = useState<string | null>(null);
   const [results, setResults] = useState<CourseAttendanceResult[]>([]);
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
 
@@ -501,6 +502,7 @@ export function App() {
   async function handleSyncTimetableFromSpectrum(): Promise<void> {
     setMayaBusy(true);
     setMayaError(null);
+    setMayaNotice(null);
     const res = await syncTimetableFromSpectrum();
     setMayaBusy(false);
     if (!res.ok) {
@@ -513,6 +515,13 @@ export function App() {
       return;
     }
     setMaya(res.data);
+    if (res.data.slots.length > 0) {
+      setMayaNotice(`Synced ${res.data.slots.length} weekly slot(s) from SPeCTRUM`);
+    } else {
+      setMayaError(
+        "Checked your tracked courses but found no dated class sessions in SPeCTRUM. Add slots manually below."
+      );
+    }
   }
 
   async function handleRestoreCourse(course: CourseEntry): Promise<void> {
@@ -1098,6 +1107,7 @@ export function App() {
                 sessionReady={sessionReady}
                 courseCount={courses.length}
                 error={mayaError}
+                notice={mayaNotice}
                 onSaveSlots={handleSaveMayaSlots}
                 onClear={handleClearMaya}
                 onSyncFromSpectrum={handleSyncTimetableFromSpectrum}

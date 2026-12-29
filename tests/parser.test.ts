@@ -293,4 +293,34 @@ describe("parser", () => {
       activityType: "Tutorial"
     });
   });
+
+  it("parses date-only attendance rows and falls back to course title day/time", () => {
+    const dateOnlyHtml = `
+      <table>
+        <tr><td>29 Dec 2026</td><td>08:00 - 11:00</td><td>Lecture</td></tr>
+        <tr><td>22/12/2026</td><td>14:00 - 16:00</td><td>Lab</td></tr>
+        <tr><td>Week 21 - 27</td><td>No time here</td><td>Ignore</td></tr>
+      </table>
+    `;
+    const fromDates = parseAttendanceSchedule(dateOnlyHtml, "WIX1002 — Attendance OCC4");
+    expect(fromDates).toHaveLength(2);
+    expect(fromDates[0]).toMatchObject({ day: "Tue", startTime: "08:00", endTime: "11:00" });
+    expect(fromDates[1]).toMatchObject({ day: "Tue", startTime: "14:00", endTime: "16:00" });
+
+    const fromTitleAmPm = parseAttendanceSchedule(
+      "<table></table>",
+      "WIX1002 FUNDAMENTALS — Attendance OCC4 (Tuesday 11am - 2pm) Dr Atif"
+    );
+    expect(fromTitleAmPm).toEqual([
+      expect.objectContaining({ courseCode: "WIX1002", occ: "4", day: "Tue", startTime: "11:00", endTime: "14:00" })
+    ]);
+
+    const fromTitleNoMeridiem = parseAttendanceSchedule(
+      "<table></table>",
+      "WIX1002 FUNDAMENTALS — Attendance k ( L) Monday 12:00 - 02:00"
+    );
+    expect(fromTitleNoMeridiem).toEqual([
+      expect.objectContaining({ courseCode: "WIX1002", day: "Mon", startTime: "12:00", endTime: "14:00" })
+    ]);
+  });
 });
