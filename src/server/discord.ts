@@ -223,7 +223,7 @@ export function formatCourseUpdatesEmbed(
         name: item.title.slice(0, 256),
         value: [
           item.courseName,
-          item.description ? item.description.slice(0, 220) : "",
+          item.description ? item.description.slice(0, 400) : "",
           `[Open announcement](${item.url})`
         ]
           .filter(Boolean)

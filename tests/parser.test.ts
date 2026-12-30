@@ -436,6 +436,67 @@ describe("parser", () => {
     ]);
   });
 
+  it("extracts section-level Text & Media labels and section summaries across all sections", () => {
+    const html = `
+      <ul>
+        <li class="section" id="section-10">
+          <h3 class="sectionname">Week 10</h3>
+          <div class="summarytext">
+            <p>Week 10 slides and recorded lecture instructions are posted below.</p>
+          </div>
+          <ul class="section">
+            <li class="activity modtype_label" id="module-9876">
+              <div class="contentwithoutlink">
+                <span class="accesshide">Hidden label text</span>
+                <button>Mark as done</button>
+                <p>Dear Students,</p>
+                <p>For lecture hall 2, the lecture session will be held in Asynchronous mode on 30th December 2026.</p>
+                <p>Password Attendance: kalau9</p>
+              </div>
+            </li>
+            <li class="activity modtype_label" id="module-short">
+              <div class="contentwithoutlink">
+                <p>Slides</p>
+              </div>
+            </li>
+          </ul>
+        </li>
+      </ul>
+    `;
+
+    const fromCourse = parseEmbeddedAnnouncements(
+      html,
+      "https://spectrum.um.edu.my/course/view.php?id=151"
+    );
+    expect(fromCourse).toHaveLength(2);
+
+    const labelItem = fromCourse.find((item) => item.id.startsWith("section-label:module-9876:"));
+    expect(labelItem).toBeDefined();
+    expect(labelItem?.sectionTitle).toBe("Week 10");
+    expect(labelItem?.title).toBe(
+      "For lecture hall 2, the lecture session will be held in Asynchronous mode on 30th December 2026."
+    );
+    expect(labelItem?.body).toContain("Password Attendance: kalau9");
+    expect(labelItem?.body).not.toContain("Hidden label text");
+    expect(labelItem?.body).not.toContain("Mark as done");
+    expect(labelItem?.url).toBe("https://spectrum.um.edu.my/course/view.php?id=151#module-9876");
+
+    const summaryItem = fromCourse.find((item) => item.id.startsWith("section-summary:"));
+    expect(summaryItem).toBeDefined();
+    expect(summaryItem?.title).toBe(
+      "Week 10 slides and recorded lecture instructions are posted below."
+    );
+
+    const fromSection = parseEmbeddedAnnouncements(
+      html,
+      "https://spectrum.um.edu.my/course/section.php?id=77"
+    );
+    const sectionLabelItem = fromSection.find((item) =>
+      item.id.startsWith("section-label:module-9876:")
+    );
+    expect(sectionLabelItem?.id).toBe(labelItem?.id);
+  });
+
   it("filters upcoming homework tasks by OCC while keeping course-wide assignments", () => {
     const occMap = new Map<string, Set<string>>([
       ["WIX1002", new Set(["4"])],

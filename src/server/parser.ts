@@ -998,12 +998,61 @@ export function parseForumDiscussions(
   return { isAnnouncement: true, forumTitle, topics };
 }
 
+const SALUTATION_RE =
+  /^(dear|hi|hello|assalam|good\s+(morning|afternoon|evening)|attention|reminder|notice)\b/i;
+
+function extractNoticeText(
+  $: cheerio.CheerioAPI,
+  el: Parameters<cheerio.CheerioAPI>[0]
+): { title: string; body: string } | null {
+  const clone = $(el).clone();
+  clone.find(".accesshide, button, script, style, .activity-actions, .completion-info").remove();
+  clone.find("br").replaceWith("\n");
+
+  const lines: string[] = [];
+  const blocks = clone.find("p, li, h1, h2, h3, h4, h5, h6").toArray();
+  if (blocks.length > 0) {
+    for (const block of blocks) {
+      const raw = $(block).text();
+      for (const part of raw.split("\n")) {
+        const cleaned = part.replace(/\s+/g, " ").trim();
+        if (cleaned) lines.push(cleaned);
+      }
+    }
+  } else {
+    for (const part of clone.text().split("\n")) {
+      const cleaned = part.replace(/\s+/g, " ").trim();
+      if (cleaned) lines.push(cleaned);
+    }
+  }
+
+  const fullText = lines.join(" ").trim();
+  if (fullText.length < 15) return null;
+
+  const first = lines[0] ?? fullText;
+  const second = lines[1];
+  let title: string;
+  let body: string;
+
+  if (second && SALUTATION_RE.test(first) && first.length <= 40) {
+    title = second.slice(0, 100);
+    body = fullText.slice(0, 500);
+  } else {
+    title = first.slice(0, 100);
+    const rest = lines.slice(1).join(" ").trim();
+    body = (rest || fullText).slice(0, 500);
+  }
+
+  return { title, body };
+}
+
 export function parseEmbeddedAnnouncements(
   html: string,
   courseUrl: string
 ): Array<{ id: string; sectionTitle: string; title: string; body: string; url: string }> {
   const $ = cheerio.load(html);
   const items: Array<{ id: string; sectionTitle: string; title: string; body: string; url: string }> = [];
+  const seenIds = new Set<string>();
   let coursePath = courseUrl;
   try {
     coursePath = new URL(courseUrl).pathname;
@@ -1011,43 +1060,95 @@ export function parseEmbeddedAnnouncements(
     // keep raw courseUrl
   }
 
+  const pushItem = (item: { id: string; sectionTitle: string; title: string; body: string; url: string }) => {
+    if (seenIds.has(item.id)) return;
+    seenIds.add(item.id);
+    items.push(item);
+  };
+
   $("li.section").each((_, section) => {
-    const sectionTitle = $(section)
-      .find(".sectionname, h3.sectionname, h3")
-      .first()
-      .text()
-      .replace(/\s+/g, " ")
-      .trim();
-    if (!isAnnouncementForumTitle(sectionTitle)) return;
-
+    const sectionTitle =
+      $(section).find(".sectionname, h3.sectionname, h3").first().text().replace(/\s+/g, " ").trim() ||
+      "Course section";
     const sectionId = $(section).attr("id") || sectionTitle;
-    const paragraphs = $(section).find("p").toArray();
-    for (let i = 0; i < paragraphs.length; i++) {
-      const p = paragraphs[i];
-      if (!p) continue;
-      const heading = $(p).find("strong, b").first().text().replace(/\s+/g, " ").trim();
-      if (!heading) continue;
+    let legacyCount = 0;
 
-      const bodyParts: string[] = [];
-      for (let j = i + 1; j < paragraphs.length; j++) {
-        const nextP = paragraphs[j];
-        if (!nextP) continue;
-        if ($(nextP).find("strong, b").length > 0) break;
-        const text = $(nextP).text().replace(/\s+/g, " ").trim();
-        if (text) bodyParts.push(text);
+    if (isAnnouncementForumTitle(sectionTitle)) {
+      const paragraphs = $(section).find("p").toArray();
+      for (let i = 0; i < paragraphs.length; i++) {
+        const p = paragraphs[i];
+        if (!p) continue;
+        const heading = $(p).find("strong, b").first().text().replace(/\s+/g, " ").trim();
+        if (!heading) continue;
+
+        const bodyParts: string[] = [];
+        for (let j = i + 1; j < paragraphs.length; j++) {
+          const nextP = paragraphs[j];
+          if (!nextP) continue;
+          if ($(nextP).find("strong, b").length > 0) break;
+          const text = $(nextP).text().replace(/\s+/g, " ").trim();
+          if (text) bodyParts.push(text);
+        }
+        const body = bodyParts.join(" ");
+        const hash = crypto
+          .createHash("sha256")
+          .update(JSON.stringify([coursePath, sectionId, heading, body]), "utf8")
+          .digest("hex");
+        pushItem({
+          id: `embedded-announcement:${hash}`,
+          sectionTitle,
+          title: heading,
+          body,
+          url: `${courseUrl}#${encodeURIComponent(sectionId)}`
+        });
+        legacyCount++;
       }
-      const body = bodyParts.join(" ");
-      const hash = crypto
-        .createHash("sha256")
-        .update(JSON.stringify([coursePath, sectionId, heading, body]), "utf8")
-        .digest("hex");
-      items.push({
-        id: `embedded-announcement:${hash}`,
-        sectionTitle,
-        title: heading,
-        body,
-        url: `${courseUrl}#${encodeURIComponent(sectionId)}`
+    }
+
+    if (legacyCount > 0) return;
+
+    $(section)
+      .find("li.modtype_label")
+      .each((_, label) => {
+        const contentEl = $(label).find(".contentwithoutlink, .activity-altcontent, .no-overflow").first();
+        const target = contentEl.length > 0 ? contentEl[0] : label;
+        if (!target) return;
+        const extracted = extractNoticeText($, target);
+        if (!extracted) return;
+
+        const moduleId = $(label).attr("id")?.trim() || undefined;
+        const hash = crypto
+          .createHash("sha256")
+          .update(JSON.stringify([moduleId || sectionTitle, extracted.title, extracted.body]), "utf8")
+          .digest("hex");
+        pushItem({
+          id: moduleId ? `section-label:${moduleId}:${hash}` : `section-label:${hash}`,
+          sectionTitle,
+          title: extracted.title,
+          body: extracted.body,
+          url: `${courseUrl}#${encodeURIComponent(moduleId || sectionId)}`
+        });
       });
+
+    const summaryEl = $(section)
+      .find(".summarytext, .summary")
+      .filter((_, el) => $(el).closest("li.activity").length === 0)
+      .first();
+    if (summaryEl.length > 0 && summaryEl[0]) {
+      const extracted = extractNoticeText($, summaryEl[0]);
+      if (extracted) {
+        const hash = crypto
+          .createHash("sha256")
+          .update(JSON.stringify([sectionTitle, extracted.title, extracted.body]), "utf8")
+          .digest("hex");
+        pushItem({
+          id: `section-summary:${hash}`,
+          sectionTitle,
+          title: extracted.title,
+          body: extracted.body,
+          url: `${courseUrl}#${encodeURIComponent(sectionId)}`
+        });
+      }
     }
   });
 
