@@ -1594,26 +1594,14 @@ span.statusChip:active {
     grid-column: span 12;
   }
 
-  /* Mobile hero: the headline block fills exactly one screen; demo card sits below */
   .heroSection {
-    padding: 32px 24px 32px;
+    padding: 28px 24px 48px;
     min-height: 0;
     display: block;
   }
 
-  .heroCopy {
-    min-height: calc(100svh - 56px - 32px);
-    padding-bottom: 32px;
-    justify-content: flex-start;
-  }
-
-  .heroArt {
-    bottom: auto;
-    height: calc(100svh - 56px);
-  }
-
   .heroArt::after {
-    background: linear-gradient(rgba(247, 247, 245, 0.85) 0%, rgba(247, 247, 245, 0.5) 40%, transparent 60%);
+    background: linear-gradient(rgba(247, 247, 245, 0.88) 0%, rgba(247, 247, 245, 0.45) 38%, transparent 65%);
   }
 
   .closingAction {
@@ -1637,12 +1625,36 @@ span.statusChip:active {
   }
 
   .heroSection {
-    padding-left: 16px;
-    padding-right: 16px;
+    padding: 24px 16px 44px;
+  }
+
+  .heroInner {
+    gap: 28px;
+  }
+
+  .heroCopy {
+    gap: 14px;
+  }
+
+  .heroTitle {
+    font-size: clamp(1.9rem, 7.5vw, 2.35rem);
   }
 
   .heroSubtitle {
     font-size: var(--text-base);
+  }
+
+  .demoStage {
+    margin-top: 12px;
+  }
+
+  .registerRow {
+    padding: 14px 16px;
+    gap: 10px;
+  }
+
+  .demoToast {
+    right: 12px;
   }
 
   /* iOS zooms (and shifts the page) when focusing inputs under 16px */
