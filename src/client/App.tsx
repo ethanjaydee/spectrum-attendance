@@ -720,6 +720,23 @@ export function App() {
 
   useEffect(() => {
     if (!remoteSession) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setRemoteSession(null);
+        void cancelRemoteLogin(remoteSession.sessionId);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [remoteSession]);
+
+  useEffect(() => {
+    if (!remoteSession) return;
     let cancelled = false;
     const timer = window.setInterval(() => {
       void (async () => {
@@ -1160,18 +1177,20 @@ export function App() {
         <div className={styles.remoteModalBackdrop} role="dialog" aria-modal="true" aria-labelledby="remote-login-title">
           <div className={styles.remoteModal}>
             <div className={styles.remoteModalHeader}>
-              <div>
+              <div className={styles.remoteModalTitleRow}>
                 <h2 id="remote-login-title" className={styles.panelTitle}>
                   {remoteSession.target === "maya" ? "Sync MAYA Timetable" : "Sign in to SPeCTRUM"}
                 </h2>
-                <p className={styles.metaText}>
+                <span className={styles.remoteModalHint}>
                   {remoteSession.target === "maya"
-                    ? "Sign in to MAYA and open your Timetable page — this window closes automatically once your classes are read."
-                    : "Sign in with Microsoft 365 & MFA — this window closes automatically once connected."}
-                </p>
+                    ? "Open your Timetable page — closes automatically"
+                    : "Closes automatically once connected"}
+                </span>
               </div>
               <button
                 type="button"
+                autoFocus
+                aria-label="Cancel sign-in"
                 onClick={() => void handleCancelRemoteLogin()}
                 className={styles.buttonSecondary}
               >
@@ -1180,7 +1199,7 @@ export function App() {
             </div>
             <iframe
               src={remoteSession.liveViewUrl}
-              title="SPeCTRUM Remote Sign-In"
+              title={remoteSession.target === "maya" ? "MAYA Remote Sign-In" : "SPeCTRUM Remote Sign-In"}
               allow="clipboard-read; clipboard-write"
               className={styles.remoteIframe}
             />

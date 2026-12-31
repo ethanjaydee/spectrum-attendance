@@ -71,6 +71,9 @@ import { createStore, type Store } from "./store.js";
 async function tryRefreshSession(store: Store, spectrum: SpectrumClient): Promise<string | null> {
   const auth = await store.readSessionAuth();
   if (!auth?.mobileToken || !auth.privateToken || typeof auth.userId !== "number") {
+    console.warn(
+      `[spectrum] auto-refresh unavailable (mobileToken=${Boolean(auth?.mobileToken)} privateToken=${Boolean(auth?.privateToken)} userId=${typeof auth?.userId === "number"})`
+    );
     return null;
   }
   const fresh = await spectrum.refreshMoodleSessionFromMobileToken(
@@ -1211,18 +1214,23 @@ export function createRequestHandler(options: ServerOptions = {}) {
             configured: false,
             valid: false,
             checkedAt: null,
-            mobileTokenConfigured: false
+            mobileTokenConfigured: false,
+            autoRefreshReady: false
           });
           return;
         }
         const mobileTokenConfigured = Boolean(auth.mobileToken);
+        const autoRefreshReady = Boolean(
+          auth.mobileToken && auth.privateToken && typeof auth.userId === "number"
+        );
         const shouldVerify = requestUrl.searchParams.get("verify") === "1";
         if (!shouldVerify) {
           sendOk<SessionStatus>(res, {
             configured: true,
             valid: true,
             checkedAt: null,
-            mobileTokenConfigured
+            mobileTokenConfigured,
+            autoRefreshReady
           });
           return;
         }
@@ -1233,7 +1241,8 @@ export function createRequestHandler(options: ServerOptions = {}) {
             configured: true,
             valid: true,
             checkedAt,
-            mobileTokenConfigured
+            mobileTokenConfigured,
+            autoRefreshReady
           });
         } catch (err) {
           if (err instanceof AppError && err.code === "SESSION_EXPIRED") {
@@ -1243,7 +1252,8 @@ export function createRequestHandler(options: ServerOptions = {}) {
                 configured: true,
                 valid: true,
                 checkedAt,
-                mobileTokenConfigured
+                mobileTokenConfigured,
+                autoRefreshReady
               });
               return;
             }
@@ -1251,7 +1261,8 @@ export function createRequestHandler(options: ServerOptions = {}) {
               configured: true,
               valid: false,
               checkedAt,
-              mobileTokenConfigured
+              mobileTokenConfigured,
+              autoRefreshReady
             });
             return;
           }

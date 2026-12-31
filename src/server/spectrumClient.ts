@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { AppError, SPECTRUM_ORIGIN, extractSesskey, parseMobileLaunchToken } from "./parser.js";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const MOODLE_MOBILE_USER_AGENT = "MoodleMobile";
 const ALLOWED_PATH_PREFIXES = [
   "/my/",
   "/course/",
@@ -317,7 +318,10 @@ export function createSpectrumClient(fetchImpl: typeof fetch = fetch) {
       }
       const res = await fetchImpl(url.href, {
         method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "User-Agent": MOODLE_MOBILE_USER_AGENT
+        },
         body: form.toString(),
         redirect: "manual",
         signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS)
@@ -346,7 +350,10 @@ export function createSpectrumClient(fetchImpl: typeof fetch = fetch) {
         );
         const res = await fetchImpl(url.href, {
           method: "GET",
-          headers: { Cookie: `MoodleSession=${moodleSession}` },
+          headers: {
+            Cookie: `MoodleSession=${moodleSession}`,
+            "User-Agent": MOODLE_MOBILE_USER_AGENT
+          },
           redirect: "manual",
           signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS)
         });
@@ -378,12 +385,16 @@ export function createSpectrumClient(fetchImpl: typeof fetch = fetch) {
         const result = (await this.callMobileWs(mobileToken, "tool_mobile_get_autologin_key", {
           privatetoken: privateToken
         })) as { key?: string; autologinurl?: string };
-        if (!result?.key || !result?.autologinurl) return null;
+        if (!result?.key || !result?.autologinurl) {
+          console.warn("[spectrum] mobile session refresh failed: missing autologin key or url");
+          return null;
+        }
         const autoUrl = validateSpectrumUrl(result.autologinurl, ["/admin/tool/mobile/"]);
         autoUrl.searchParams.set("userid", String(userId));
         autoUrl.searchParams.set("key", result.key);
         const res = await fetchImpl(autoUrl.href, {
           method: "GET",
+          headers: { "User-Agent": MOODLE_MOBILE_USER_AGENT },
           redirect: "manual",
           signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS)
         });
@@ -395,8 +406,13 @@ export function createSpectrumClient(fetchImpl: typeof fetch = fetch) {
           const match = /MoodleSession=([^;\s]+)/.exec(header);
           if (match?.[1]) return match[1];
         }
+        console.warn(`[spectrum] mobile session refresh failed: no MoodleSession cookie (HTTP ${res.status})`);
         return null;
-      } catch {
+      } catch (err) {
+        console.warn(
+          "[spectrum] mobile session refresh failed:",
+          err instanceof Error ? err.message : "unknown error"
+        );
         return null;
       }
     },

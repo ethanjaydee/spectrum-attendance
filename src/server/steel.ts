@@ -267,7 +267,11 @@ export function createSteelClient(deps: { fetchImpl?: typeof fetch; WebSocketImp
         // Non-fatal: still return the live browser session so the user can navigate inside it
       }
 
-      return { sessionId, liveViewUrl: data.debugUrl };
+      const liveUrl = new URL(data.debugUrl);
+      liveUrl.searchParams.set("interactive", "true");
+      liveUrl.searchParams.set("showControls", "false");
+
+      return { sessionId, liveViewUrl: liveUrl.toString() };
     },
 
     async readSpectrumCookie(

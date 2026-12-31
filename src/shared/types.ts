@@ -16,6 +16,7 @@ export interface SessionStatus {
   valid: boolean;
   checkedAt: string | null;
   mobileTokenConfigured?: boolean;
+  autoRefreshReady?: boolean;
 }
 
 export interface CourseEntry {

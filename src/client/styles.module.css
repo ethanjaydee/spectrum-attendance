@@ -1960,23 +1960,25 @@ span.statusChip:active {
   position: fixed;
   inset: 0;
   z-index: 50;
-  background: rgba(20, 20, 20, 0.55);
+  background: var(--surface);
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
+  align-items: stretch;
+  justify-content: stretch;
+  padding: 0;
 }
 
 .remoteModal {
-  width: min(960px, 94vw);
-  height: min(720px, 86vh);
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
   background: var(--surface);
-  border: 1px solid var(--hairline-strong);
-  border-radius: 12px;
+  border: none;
+  border-radius: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.25);
+  box-shadow: none;
 }
 
 .remoteModalHeader {
@@ -1984,15 +1986,34 @@ span.statusChip:active {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 18px;
+  min-height: 44px;
+  padding: 6px 14px;
   border-bottom: 1px solid var(--hairline);
+  flex-shrink: 0;
+}
+
+.remoteModalTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.remoteModalHint {
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .remoteIframe {
   flex: 1;
   width: 100%;
+  height: 100%;
+  display: block;
   border: none;
-  background: var(--bg);
+  background: #ffffff;
 }
 
 /* Course updates grouped accordion */

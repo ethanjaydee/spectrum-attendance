@@ -1523,4 +1523,38 @@ describe("local proxy server", () => {
       Array.from({ length: 9 }, (_, i) => `Tutorial ${i + 1}`)
     );
   });
+
+  it("sends MoodleMobile User-Agent during mobile session auto-refresh and extracts MoodleSession", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            key: "auto-key-123",
+            autologinurl: "https://spectrum.um.edu.my/admin/tool/mobile/autologin.php"
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response("", {
+          status: 303,
+          headers: {
+            Location: "https://spectrum.um.edu.my/my/",
+            "Set-Cookie": "MoodleSession=fresh-session-xyz; Path=/; Secure; HttpOnly"
+          }
+        })
+      );
+
+    const client = createSpectrumClient(fetchMock);
+    const refreshed = await client.refreshMoodleSessionFromMobileToken("mob-tok", "priv-tok", 42);
+    expect(refreshed).toBe("fresh-session-xyz");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const firstHeaders = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>;
+    const secondHeaders = fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>;
+    expect(firstHeaders?.["User-Agent"]).toBe("MoodleMobile");
+    expect(secondHeaders?.["User-Agent"]).toBe("MoodleMobile");
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain("userid=42");
+    expect(String(fetchMock.mock.calls[1]?.[0])).toContain("key=auto-key-123");
+  });
 });
