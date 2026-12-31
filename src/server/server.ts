@@ -1317,10 +1317,16 @@ export function createRequestHandler(options: ServerOptions = {}) {
             503
           );
         }
-        const body = (await readJsonBody(req).catch(() => ({}))) as { target?: unknown };
+        const body = (await readJsonBody(req).catch(() => ({}))) as {
+          target?: unknown;
+          isMobile?: unknown;
+        };
         const initialUrl =
           body?.target === "maya" ? "https://maya.um.edu.my/" : "https://spectrum.um.edu.my/my/";
-        const started = await steel.startSession(apiKey, initialUrl);
+        const isMobile = body?.isMobile === true;
+        const started = isMobile
+          ? await steel.startSession(apiKey, initialUrl, { isMobile: true })
+          : await steel.startSession(apiKey, initialUrl);
         sendOk<RemoteLoginStartResponse>(res, started);
         return;
       }

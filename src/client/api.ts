@@ -177,11 +177,12 @@ export function getRemoteLoginStatus(): Promise<ApiResponse<RemoteLoginStatus>> 
 }
 
 export function startRemoteLogin(
-  target: "spectrum" | "maya" = "spectrum"
+  target: "spectrum" | "maya" = "spectrum",
+  isMobile?: boolean
 ): Promise<ApiResponse<RemoteLoginStartResponse>> {
   return request<RemoteLoginStartResponse>("/api/remote-login/start", {
     method: "POST",
-    body: JSON.stringify({ target })
+    body: JSON.stringify({ target, ...(isMobile ? { isMobile: true } : {}) })
   });
 }
 

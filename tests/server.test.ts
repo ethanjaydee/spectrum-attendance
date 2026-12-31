@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sendDiscordWebhook } from "../src/server/discord.js";
 import { createServer, runScheduledNotificationCheck } from "../src/server/server.js";
 import { createSpectrumClient } from "../src/server/spectrumClient.js";
-import type { SteelClient } from "../src/server/steel.js";
+import { createSteelClient, type SteelClient } from "../src/server/steel.js";
 import { createStore } from "../src/server/store.js";
 
 const fixturesDir = path.resolve(process.cwd(), "tests/fixtures");
@@ -1556,5 +1556,56 @@ describe("local proxy server", () => {
     expect(secondHeaders?.["User-Agent"]).toBe("MoodleMobile");
     expect(String(fetchMock.mock.calls[1]?.[0])).toContain("userid=42");
     expect(String(fetchMock.mock.calls[1]?.[0])).toContain("key=auto-key-123");
+  });
+
+  it("configures Steel sessions for fullscreen desktop and portrait mobile with controls hidden", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: "sess_desktop123",
+            debugUrl: "https://connect.steel.dev/sessions/sess_desktop123",
+            websocketUrl: "wss://connect.steel.dev/ws"
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: "sess_mobile1234",
+            debugUrl: "https://connect.steel.dev/sessions/sess_mobile1234",
+            websocketUrl: "wss://connect.steel.dev/ws"
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+    // Avoid waiting for CDP connect timeout by rejecting open immediately via error listener
+    const instantFailWs = class {
+      addEventListener(event: string, cb: () => void) {
+        if (event === "error") queueMicrotask(cb);
+      }
+      send() {}
+      close() {}
+    } as unknown as typeof WebSocket;
+
+    const steel = createSteelClient({ fetchImpl: fetchMock, WebSocketImpl: instantFailWs });
+    const desktop = await steel.startSession("steel-key", "https://spectrum.um.edu.my/my/");
+    const mobile = await steel.startSession("steel-key", "https://spectrum.um.edu.my/my/", {
+      isMobile: true
+    });
+
+    const desktopBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    const mobileBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(desktopBody.fullscreen).toBe(true);
+    expect(desktopBody.deviceConfig).toBeUndefined();
+    expect(mobileBody.deviceConfig).toEqual({ device: "mobile" });
+    expect(mobileBody.fullscreen).toBeUndefined();
+
+    expect(desktop.liveViewUrl).toContain("interactive=true");
+    expect(desktop.liveViewUrl).toContain("showControls=false");
+    expect(mobile.liveViewUrl).toContain("interactive=true");
+    expect(mobile.liveViewUrl).toContain("showControls=false");
   });
 });

@@ -214,17 +214,21 @@ export function createSteelClient(deps: { fetchImpl?: typeof fetch; WebSocketImp
   return {
     async startSession(
       apiKey: string,
-      initialUrl: string
+      initialUrl: string,
+      opts?: { isMobile?: boolean }
     ): Promise<{ sessionId: string; liveViewUrl: string }> {
       let res: Response;
       try {
+        const sessionBody = opts?.isMobile
+          ? { timeout: REMOTE_SESSION_TIMEOUT_MS, deviceConfig: { device: "mobile" } }
+          : { timeout: REMOTE_SESSION_TIMEOUT_MS, fullscreen: true };
         res = await fetchImpl(`${STEEL_API_ORIGIN}/v1/sessions`, {
           method: "POST",
           headers: {
             "Steel-Api-Key": apiKey,
             "Content-Type": "application/json"
           },
-          body: JSON.stringify({ timeout: REMOTE_SESSION_TIMEOUT_MS }),
+          body: JSON.stringify(sessionBody),
           signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
         });
       } catch (err) {
@@ -262,6 +266,21 @@ export function createSteelClient(deps: { fetchImpl?: typeof fetch; WebSocketImp
           const targetSessionId = typeof attached.sessionId === "string" ? attached.sessionId : undefined;
           if (!targetSessionId) return;
           await send("Page.navigate", { url: initialUrl }, targetSessionId);
+          if (opts?.isMobile) {
+            try {
+              const win = await send("Browser.getWindowForTarget", {
+                targetId: pageTarget.targetId
+              });
+              if (typeof win.windowId === "number") {
+                await send("Browser.setWindowBounds", {
+                  windowId: win.windowId,
+                  bounds: { windowState: "fullscreen" }
+                });
+              }
+            } catch {
+              // Best-effort fullscreen to hide browser tabs inside portrait mobile window
+            }
+          }
         });
       } catch {
         // Non-fatal: still return the live browser session so the user can navigate inside it

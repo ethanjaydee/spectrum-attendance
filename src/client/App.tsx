@@ -321,7 +321,9 @@ export function App() {
     setRemoteBusy(true);
     if (target === "maya") setMayaError(null);
     else setSessionError(null);
-    const res = await startRemoteLogin(target);
+    const isMobile =
+      typeof window !== "undefined" && window.innerHeight > window.innerWidth && window.innerWidth <= 900;
+    const res = await startRemoteLogin(target, isMobile);
     setRemoteBusy(false);
     if (!res.ok) {
       if (res.error.code === "UNAUTHORIZED") setAuth({ authRequired: true, authenticated: false });
@@ -720,8 +722,14 @@ export function App() {
 
   useEffect(() => {
     if (!remoteSession) return;
-    const prevOverflow = document.body.style.overflow;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevHtmlOverscroll = document.documentElement.style.overscrollBehavior;
+    const prevBodyOverscroll = document.body.style.overscrollBehavior;
+    document.documentElement.style.overflow = "hidden";
     document.body.style.overflow = "hidden";
+    document.documentElement.style.overscrollBehavior = "none";
+    document.body.style.overscrollBehavior = "none";
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setRemoteSession(null);
@@ -730,7 +738,10 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
-      document.body.style.overflow = prevOverflow;
+      document.documentElement.style.overflow = prevHtmlOverflow;
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overscrollBehavior = prevHtmlOverscroll;
+      document.body.style.overscrollBehavior = prevBodyOverscroll;
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [remoteSession]);
