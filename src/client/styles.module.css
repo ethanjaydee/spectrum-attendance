@@ -43,6 +43,11 @@
 
 :global(html) {
   scroll-behavior: smooth;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  overflow-x: hidden;
+  overflow-x: clip;
+  overscroll-behavior: none;
 }
 
 :global(body) {
@@ -53,7 +58,13 @@
   color: var(--text-primary);
   background: var(--bg);
   -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  width: 100%;
   overflow-x: hidden;
+  overflow-x: clip;
+  overscroll-behavior: none;
+  /* Vertical scroll + pinch zoom only: stops sideways page drift on touch */
+  touch-action: pan-y pinch-zoom;
 }
 
 :global(code) {
@@ -68,6 +79,7 @@
 .appShell {
   --scroll-progress: 0;
   min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   flex-direction: column;
   background: var(--bg);
@@ -313,6 +325,9 @@ span.statusChip:active {
   overflow: hidden;
   background: var(--bg);
   padding: 56px 24px 48px;
+  min-height: min(calc(100svh - 56px), 780px);
+  display: flex;
+  align-items: center;
 }
 
 .heroArt {
@@ -322,12 +337,12 @@ span.statusChip:active {
   overflow: hidden;
   pointer-events: none;
   background:
-    radial-gradient(ellipse 68% 64% at 72% 48%, rgba(29, 59, 110, 0.14), transparent 72%),
-    radial-gradient(ellipse 56% 52% at 24% 80%, rgba(142, 167, 207, 0.18), transparent 70%);
+    radial-gradient(ellipse 80% 50% at 60% 100%, rgba(29, 59, 110, 0.12), transparent 72%),
+    radial-gradient(ellipse 56% 40% at 20% 100%, rgba(142, 167, 207, 0.16), transparent 70%);
   transform: translate3d(0, calc(var(--hero-scroll, 0) * 34px), 0);
   will-change: transform;
-  mask-image: linear-gradient(#000 66%, #000d 78%, transparent 99%);
-  -webkit-mask-image: linear-gradient(#000 66%, #000d 78%, transparent 99%);
+  mask-image: linear-gradient(#000 80%, transparent 100%);
+  -webkit-mask-image: linear-gradient(#000 80%, transparent 100%);
 }
 
 .heroArt::after {
@@ -335,12 +350,14 @@ span.statusChip:active {
   position: absolute;
   inset: 0;
   z-index: 1;
-  background: radial-gradient(ellipse 62% 62% at 24% 48%, rgba(247, 247, 245, 0.9) 12%, rgba(247, 247, 245, 0.62) 48%, transparent 86%);
+  /* Soft paper scrim behind the headline so waves never compete with text */
+  background: radial-gradient(ellipse 48% 56% at 22% 44%, rgba(247, 247, 245, 0.85) 20%, rgba(247, 247, 245, 0.4) 60%, transparent 90%);
 }
 
 .heroInner {
   position: relative;
   z-index: 1;
+  width: 100%;
   max-width: 1180px;
   margin: 0 auto;
   align-items: center;
@@ -351,6 +368,22 @@ span.statusChip:active {
   flex-direction: column;
   align-items: flex-start;
   gap: 20px;
+}
+
+.heroCopy > * {
+  animation: fadeRise 520ms var(--ease) both;
+}
+
+.heroCopy > :nth-child(2) {
+  animation-delay: 70ms;
+}
+
+.heroCopy > :nth-child(3) {
+  animation-delay: 140ms;
+}
+
+.heroCopy > :nth-child(4) {
+  animation-delay: 210ms;
 }
 
 .heroTitle {
@@ -399,8 +432,106 @@ span.statusChip:active {
 }
 
 .heroParallaxCard {
-  transform: translate3d(0, calc(var(--hero-scroll, 0) * -18px), 0);
+  /* Scroll-linked: card rises, tips back and shrinks slightly as you leave the hero */
+  transform: perspective(1200px) translate3d(0, calc(var(--hero-scroll, 0) * -28px), 0)
+    rotateX(calc(var(--hero-scroll, 0) * 7deg)) scale(calc(1 - var(--hero-scroll, 0) * 0.05));
+  transform-origin: 50% 100%;
   will-change: transform;
+}
+
+.demoStage {
+  position: relative;
+  margin-top: 20px;
+}
+
+.liveDot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 999px;
+  background: var(--positive);
+  animation: livePulse 1.6s ease-out infinite;
+}
+
+@keyframes livePulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(21, 128, 61, 0.45);
+  }
+  100% {
+    box-shadow: 0 0 0 7px rgba(21, 128, 61, 0);
+  }
+}
+
+.fakeButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: default;
+  user-select: none;
+  transition: background-color 200ms var(--ease), transform 160ms var(--ease);
+}
+
+.fakeButtonPressed {
+  transform: scale(0.96);
+}
+
+.meterTrack {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--raised);
+  overflow: hidden;
+}
+
+.meterFill {
+  height: 100%;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transform-origin: left center;
+  transition: transform 900ms var(--ease);
+}
+
+.demoToast {
+  position: absolute;
+  top: -34px;
+  right: 18px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(20, 20, 20, 0.14);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  animation: toastPop 520ms var(--ease) both;
+}
+
+.demoToast strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.demoToastLow {
+  top: auto;
+  bottom: -16px;
+  color: var(--positive);
+}
+
+@keyframes toastPop {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .ctaArrow {
@@ -549,6 +680,7 @@ span.statusChip:active {
   line-height: 16px;
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
+  text-wrap: pretty;
 }
 
 .registerOptions {
@@ -607,6 +739,18 @@ span.statusChip:active {
   color: var(--positive);
   font-size: var(--text-sm);
   font-weight: 500;
+  animation: popIn 360ms var(--ease) both;
+}
+
+@keyframes popIn {
+  from {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 /* Landing Ruled Sections */
@@ -689,11 +833,16 @@ span.statusChip:active {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  transition: border-color 140ms var(--ease);
+  transition: border-color 160ms var(--ease), box-shadow 200ms var(--ease);
 }
 
 .guardrailCard:hover {
   border-color: var(--hairline-strong);
+  box-shadow: 0 8px 24px rgba(20, 20, 20, 0.06);
+}
+
+.guardrailCard[data-visible="true"]:hover {
+  transform: translateY(-2px);
 }
 
 .closingSection {
@@ -1398,13 +1547,23 @@ span.statusChip:active {
 }
 
 .enterMockup {
-  animation: fadeRise 500ms var(--ease) 100ms both;
+  /* opacity only: an animated transform would override the scroll-linked tilt */
+  animation: fadeIn 600ms var(--ease) 100ms both;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
 .revealItem {
   opacity: 0;
   transform: translateY(14px);
-  transition: opacity 460ms var(--ease), transform 460ms var(--ease);
+  transition: opacity 460ms var(--ease), transform 460ms var(--ease), box-shadow 200ms var(--ease), border-color 160ms var(--ease);
 }
 
 .revealItem[data-visible="true"] {
@@ -1435,8 +1594,26 @@ span.statusChip:active {
     grid-column: span 12;
   }
 
+  /* Mobile hero: the headline block fills exactly one screen; demo card sits below */
   .heroSection {
-    padding: 36px 24px 32px;
+    padding: 32px 24px 32px;
+    min-height: 0;
+    display: block;
+  }
+
+  .heroCopy {
+    min-height: calc(100svh - 56px - 32px);
+    padding-bottom: 32px;
+    justify-content: flex-start;
+  }
+
+  .heroArt {
+    bottom: auto;
+    height: calc(100svh - 56px);
+  }
+
+  .heroArt::after {
+    background: linear-gradient(rgba(247, 247, 245, 0.85) 0%, rgba(247, 247, 245, 0.5) 40%, transparent 60%);
   }
 
   .closingAction {
@@ -1462,6 +1639,17 @@ span.statusChip:active {
   .heroSection {
     padding-left: 16px;
     padding-right: 16px;
+  }
+
+  .heroSubtitle {
+    font-size: var(--text-base);
+  }
+
+  /* iOS zooms (and shifts the page) when focusing inputs under 16px */
+  :global(input),
+  :global(select),
+  :global(textarea) {
+    font-size: 16px !important;
   }
 }
 

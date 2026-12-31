@@ -47,20 +47,18 @@ const GUARDRAILS = [
   }
 ];
 
-type DemoStatus = "Present" | "Late" | "Absent";
+// Self-playing story: class opens -> alert -> pick status -> submit -> recorded
+const STEP_MS = [2200, 1100, 1300, 3200];
 
 export function LandingPage({
   sessionReady,
   courseCount,
   onOpenDashboard
 }: LandingPageProps) {
-  const [demoStatus, setDemoStatus] = useState<DemoStatus>("Present");
-  const [demoSubmitting, setDemoSubmitting] = useState(false);
-  const [demoRecorded, setDemoRecorded] = useState(false);
+  const [step, setStep] = useState(0);
   const [motionOK, setMotionOK] = useState(false);
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
 
-  const timerRef = useRef<number | null>(null);
   const heroRef = useRef<HTMLElement | null>(null);
   const howRef = useRef<HTMLElement | null>(null);
   const guardrailsRef = useRef<HTMLElement | null>(null);
@@ -145,32 +143,13 @@ export function LandingPage({
   }, [motionOK]);
 
   useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-      }
-    };
-  }, []);
-
-  function handleDemoSubmit() {
-    if (demoSubmitting || demoRecorded) return;
-    setDemoSubmitting(true);
-    timerRef.current = window.setTimeout(() => {
-      setDemoSubmitting(false);
-      setDemoRecorded(true);
-      timerRef.current = null;
-    }, 650);
-  }
-
-  function handleDemoReset() {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
+    if (!motionOK) {
+      setStep(3);
+      return;
     }
-    setDemoSubmitting(false);
-    setDemoRecorded(false);
-    setDemoStatus("Present");
-  }
+    const t = window.setTimeout(() => setStep((s) => (s + 1) % STEP_MS.length), STEP_MS[step]);
+    return () => window.clearTimeout(t);
+  }, [step, motionOK]);
 
   return (
     <div className={styles.landing}>
@@ -182,24 +161,30 @@ export function LandingPage({
               backgroundColor="#F7F7F5"
               horizonColor="#E6ECF5"
               waveColor="#1D3B6E"
-              crestColor="#8EA7CF"
-              tilt={52}
-              fogDepth={24}
-              sheen={0.14}
-              speed={0.2}
-              opacity={0.5}
+              crestColor="#C9D6EA"
+              tilt={74}
+              height={4}
+              amplitude={2.2}
+              waveScale={0.85}
+              brightness={1.5}
+              fogDepth={18}
+              sheen={0.35}
+              speed={0.22}
+              opacity={0.9}
               grain={0}
-              intro={false}
-              mouseInteraction={false}
-              swellOnClick={false}
-              quality="low"
+              intro={true}
+              mouseInteraction={true}
+              parallaxStrength={0.3}
+              mouseStrength={0.3}
+              swellOnClick={true}
+              quality="medium"
               dpr={1}
             />
           )}
         </div>
 
         <div className={`${styles.heroInner} ${styles.grid12}`}>
-          <div className={`${styles.heroCopy} ${styles.colSpan5} ${styles.enterHero}`}>
+          <div className={`${styles.heroCopy} ${styles.colSpan5}`}>
             <h1 id="hero-heading" className={styles.heroTitle}>
               One desk for SPeCTRUM attendance
             </h1>
@@ -227,102 +212,118 @@ export function LandingPage({
             </div>
           </div>
 
-          <div
-            className={`${styles.registerWindow} ${styles.colSpan7} ${styles.heroParallaxCard} ${styles.enterMockup}`}
-            aria-label="Interactive attendance register demo"
-          >
-            <div className={styles.registerChrome}>
-              <span className={styles.monoMeta}>Semester register</span>
-              <span className={styles.demoTag}>Interactive demo</span>
-            </div>
-
-            <div className={styles.registerRow}>
-              <div className={styles.registerRowHead}>
-                <div>
-                  <div className={styles.registerCode}>WIA2005</div>
-                  <div className={styles.registerCourse}>Algorithm Design and Analysis</div>
-                </div>
-                {demoRecorded ? (
-                  <span className={styles.registerRecorded}>
-                    <IconCheck size={16} />
-                    <span>{demoStatus}</span>
-                  </span>
-                ) : (
-                  <span className={styles.quietTag}>Open</span>
-                )}
-              </div>
-
-              <div className={styles.registerMeta}>Mon 29 Dec · 10:00–12:00 · Week 10 lecture</div>
-
-              <div className={styles.registerOptions} role="group" aria-label="Demo status">
-                {(["Present", "Late", "Absent"] as const).map((option) => (
-                  <button
-                    key={option}
-                    type="button"
-                    disabled={demoSubmitting || demoRecorded}
-                    onClick={() => setDemoStatus(option)}
-                    className={`${styles.registerOption} ${
-                      demoStatus === option ? styles.registerOptionActive : ""
-                    }`}
-                  >
-                    {option}
-                  </button>
-                ))}
-              </div>
-
-              <div className={styles.registerFormRow}>
-                <button
-                  type="button"
-                  disabled={demoSubmitting || demoRecorded}
-                  onClick={handleDemoSubmit}
-                  className={demoRecorded ? styles.buttonSuccess : styles.buttonPrimary}
-                >
-                  {demoRecorded ? (
-                    <>
-                      <IconCheck size={16} />
-                      <span>Recorded ({demoStatus})</span>
-                    </>
-                  ) : demoSubmitting ? (
-                    "Submitting"
-                  ) : (
-                    `Mark ${demoStatus}`
-                  )}
-                </button>
-
-                {demoSubmitting && (
-                  <div className={styles.inlineLoader} role="status">
-                    <LatticeLoader
-                      status="working"
-                      pattern="spin"
-                      label="Recording"
-                      color="#1D3B6E"
-                      cellSize={5}
-                      gap={2}
-                    />
-                  </div>
-                )}
-
-                {demoRecorded && (
-                  <button type="button" onClick={handleDemoReset} className={styles.buttonGhost}>
-                    Reset demo
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className={`${styles.registerRow} ${styles.registerRowQuiet}`}>
-              <div className={styles.registerRowHead}>
-                <div>
-                  <div className={styles.registerCode}>WIX2002</div>
-                  <div className={styles.registerCourse}>Project Management</div>
-                </div>
-                <span className={styles.registerRecorded}>
-                  <IconCheck size={16} />
-                  <span>Self-recorded</span>
+          <div className={`${styles.demoStage} ${styles.colSpan7} ${styles.heroParallaxCard} ${styles.enterMockup}`}>
+            <div className={styles.registerWindow} role="img" aria-label="Animated preview of an attendance register being marked present">
+              <div className={styles.registerChrome}>
+                <span className={styles.monoMeta}>Semester register</span>
+                <span className={styles.demoTag}>
+                  <span className={styles.liveDot} />
+                  Live preview
                 </span>
               </div>
-              <div className={styles.registerMeta}>Mon 29 Dec · 08:00–10:00 · Week 10 lecture</div>
+
+              <div className={styles.registerRow}>
+                <div className={styles.registerRowHead}>
+                  <div>
+                    <div className={styles.registerCode}>WIA2005</div>
+                    <div className={styles.registerCourse}>Algorithm Design and Analysis</div>
+                  </div>
+                  {step === 3 ? (
+                    <span key="rec" className={styles.registerRecorded}>
+                      <IconCheck size={16} />
+                      <span>Present</span>
+                    </span>
+                  ) : (
+                    <span key="open" className={styles.quietTag}>Open</span>
+                  )}
+                </div>
+
+                <div className={styles.registerMeta}>Mon 29 Dec · 10:00–12:00 · Week 10 lecture</div>
+
+                <div className={styles.registerOptions} aria-hidden="true">
+                  {["Present", "Late", "Absent"].map((option) => (
+                    <span
+                      key={option}
+                      className={`${styles.registerOption} ${
+                        option === "Present" && step >= 1 ? styles.registerOptionActive : ""
+                      }`}
+                    >
+                      {option}
+                    </span>
+                  ))}
+                </div>
+
+                <div className={styles.registerFormRow} aria-hidden="true">
+                  <span
+                    className={`${step === 3 ? styles.buttonSuccess : styles.buttonPrimary} ${styles.fakeButton} ${
+                      step === 2 ? styles.fakeButtonPressed : ""
+                    }`}
+                  >
+                    {step === 3 ? (
+                      <>
+                        <IconCheck size={16} />
+                        <span>Recorded (Present)</span>
+                      </>
+                    ) : step === 2 ? (
+                      "Submitting"
+                    ) : (
+                      "Mark Present"
+                    )}
+                  </span>
+                  {step === 2 && (
+                    <div className={styles.inlineLoader}>
+                      <LatticeLoader
+                        status="working"
+                        pattern="spin"
+                        label="Recording"
+                        color="#1D3B6E"
+                        cellSize={5}
+                        gap={2}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className={`${styles.registerRow} ${styles.registerRowQuiet}`}>
+                <div className={styles.registerRowHead}>
+                  <div>
+                    <div className={styles.registerCode}>WIX2002</div>
+                    <div className={styles.registerCourse}>Project Management</div>
+                  </div>
+                  <span className={styles.registerRecorded}>
+                    <IconCheck size={16} />
+                    <span>Self-recorded</span>
+                  </span>
+                </div>
+                <div className={styles.registerMeta}>Mon 29 Dec · 08:00–10:00 · Week 10 lecture</div>
+              </div>
+
+              <div className={styles.registerRow}>
+                <div className={styles.registerRowHead}>
+                  <span className={styles.registerCode}>Semester attendance</span>
+                  <span className={styles.registerCode}>{step === 3 ? "94%" : "88%"}</span>
+                </div>
+                <div className={styles.meterTrack}>
+                  <div className={styles.meterFill} style={{ transform: `scaleX(${step === 3 ? 0.94 : 0.88})` }} />
+                </div>
+              </div>
             </div>
+
+            {step === 0 && (
+              <div key="toast" className={styles.demoToast} aria-hidden="true">
+                <span className={styles.liveDot} />
+                <span>
+                  <strong>Discord</strong> · WIA2005 is open now
+                </span>
+              </div>
+            )}
+            {step === 3 && (
+              <div key="toast2" className={`${styles.demoToast} ${styles.demoToastLow}`} aria-hidden="true">
+                <IconCheck size={14} />
+                <span>Recorded · verified from Moodle</span>
+              </div>
+            )}
           </div>
         </div>
       </section>

@@ -925,9 +925,16 @@ export function App() {
             </section>
           </div>
         ) : !sessionLoaded ? (
-          <div className={styles.emptyState}>
-            <p className={styles.metaText}>Checking SPeCTRUM session</p>
-          </div>
+          authError ? (
+            <p role="alert" className={styles.errorBanner}>
+              <IconAlert size={16} className={styles.inlineIcon} />
+              <span>{authError}</span>
+            </p>
+          ) : (
+            <div className={styles.emptyState}>
+              <p className={styles.metaText}>Checking SPeCTRUM session</p>
+            </div>
+          )
         ) : !sessionReady ? (
           <div className={styles.authGate}>
             <section className={styles.panel} aria-labelledby="connect-spectrum-heading">
