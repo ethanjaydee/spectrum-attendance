@@ -4,7 +4,11 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sendDiscordWebhook } from "../src/server/discord.js";
-import { createServer, runScheduledNotificationCheck } from "../src/server/server.js";
+import {
+  createServer,
+  runScheduledNotificationCheck,
+  runScheduledSessionKeepalive
+} from "../src/server/server.js";
 import { createSpectrumClient } from "../src/server/spectrumClient.js";
 import { createSteelClient, type SteelClient } from "../src/server/steel.js";
 import { createStore } from "../src/server/store.js";
@@ -23,6 +27,7 @@ describe("local proxy server", () => {
   let steelMock: {
     startSession: ReturnType<typeof vi.fn<SteelClient["startSession"]>>;
     readSpectrumCookie: ReturnType<typeof vi.fn<SteelClient["readSpectrumCookie"]>>;
+    typeText: ReturnType<typeof vi.fn<SteelClient["typeText"]>>;
     readMayaSlots: ReturnType<typeof vi.fn<SteelClient["readMayaSlots"]>>;
     releaseSession: ReturnType<typeof vi.fn<SteelClient["releaseSession"]>>;
   };
@@ -39,6 +44,7 @@ describe("local proxy server", () => {
     steelMock = {
       startSession: vi.fn<SteelClient["startSession"]>(),
       readSpectrumCookie: vi.fn<SteelClient["readSpectrumCookie"]>(),
+      typeText: vi.fn<SteelClient["typeText"]>(),
       readMayaSlots: vi.fn<SteelClient["readMayaSlots"]>(),
       releaseSession: vi.fn<SteelClient["releaseSession"]>().mockResolvedValue(undefined)
     };
@@ -1607,5 +1613,193 @@ describe("local proxy server", () => {
     expect(desktop.liveViewUrl).toContain("showControls=false");
     expect(mobile.liveViewUrl).toContain("interactive=true");
     expect(mobile.liveViewUrl).toContain("showControls=false");
+  });
+
+  it("starts Steel on launch.php, captures privateToken on poll, and stays pending on launch.php without token", async () => {
+    process.env.STEEL_API_KEY = "steel-test-key";
+    steelMock.startSession.mockResolvedValueOnce({
+      sessionId: "sess_launch01",
+      liveViewUrl: "https://connect.steel.dev/sessions/sess_launch01"
+    });
+
+    const started = await fetch(`${baseUrl}/api/remote-login/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "spectrum" })
+    });
+    expect(started.status).toBe(200);
+    const startUrl = steelMock.startSession.mock.calls[0]?.[1] ?? "";
+    expect(startUrl).toMatch(
+      /^https:\/\/spectrum\.um\.edu\.my\/admin\/tool\/mobile\/launch\.php\?service=moodle_mobile_app&passport=[a-f0-9]{32}&confirmed=1$/
+    );
+
+    // Still on launch.php without token link -> stays pending (does not hit /my/)
+    steelMock.readSpectrumCookie.mockResolvedValueOnce({
+      active: true,
+      moodleSession: "fresh-moodle-cookie",
+      launchTokenUrl: null,
+      pageUrl: "https://spectrum.um.edu.my/admin/tool/mobile/launch.php?service=moodle_mobile_app"
+    });
+    const pending = await fetch(`${baseUrl}/api/remote-login/poll`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "sess_launch01" })
+    });
+    expect(pending.status).toBe(200);
+    expect(await pending.json()).toMatchObject({ ok: true, data: { status: "pending" } });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Token link present -> parses privateToken, fetches userId, saves both, releases session
+    const encodedToken = encodeURIComponent(
+      Buffer.from("hash:::mob-tok-abc:::priv-tok-xyz", "utf8").toString("base64")
+    );
+    steelMock.readSpectrumCookie.mockResolvedValueOnce({
+      active: true,
+      moodleSession: "fresh-moodle-cookie",
+      launchTokenUrl: `moodlemobile://token=${encodedToken}`,
+      pageUrl: "https://spectrum.um.edu.my/admin/tool/mobile/launch.php?service=moodle_mobile_app&confirmed=1"
+    });
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ userid: 99 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      })
+    );
+
+    const connected = await fetch(`${baseUrl}/api/remote-login/poll`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "sess_launch01" })
+    });
+    expect(connected.status).toBe(200);
+    expect(await connected.json()).toMatchObject({
+      ok: true,
+      data: {
+        status: "connected",
+        session: {
+          configured: true,
+          valid: true,
+          mobileTokenConfigured: true,
+          autoRefreshReady: true
+        }
+      }
+    });
+    const store = createStore(tmpDir);
+    const saved = await store.readSessionAuth();
+    expect(saved).toMatchObject({
+      moodleSession: "fresh-moodle-cookie",
+      mobileToken: "mob-tok-abc",
+      privateToken: "priv-tok-xyz",
+      userId: 99
+    });
+    expect(steelMock.releaseSession).toHaveBeenCalledWith("steel-test-key", "sess_launch01");
+  });
+
+  it("validates and forwards POST /api/remote-login/type to Steel", async () => {
+    process.env.STEEL_API_KEY = "steel-test-key";
+
+    const empty = await fetch(`${baseUrl}/api/remote-login/type`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "sess_12345678", text: "" })
+    });
+    expect(empty.status).toBe(400);
+
+    steelMock.typeText.mockResolvedValueOnce({ active: true });
+    const sent = await fetch(`${baseUrl}/api/remote-login/type`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "sess_12345678", text: "secret-pass", submit: true })
+    });
+    expect(sent.status).toBe(200);
+    expect(await sent.json()).toMatchObject({ ok: true, data: { status: "sent" } });
+    expect(steelMock.typeText).toHaveBeenCalledWith("steel-test-key", "sess_12345678", "secret-pass", true);
+
+    steelMock.typeText.mockResolvedValueOnce({ active: false });
+    const expired = await fetch(`${baseUrl}/api/remote-login/type`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "sess_12345678", text: "abc" })
+    });
+    expect(expired.status).toBe(200);
+    expect(await expired.json()).toMatchObject({ ok: true, data: { status: "expired" } });
+  });
+
+  it("auto-refreshes expired MoodleSession on GET /api/attendance and in runScheduledSessionKeepalive", async () => {
+    const store = createStore(tmpDir);
+    await store.writeSession("expired-cookie", {
+      mobileToken: "mob-1",
+      privateToken: "priv-1",
+      userId: 7
+    });
+    await store.writeCourses([
+      {
+        id: "mod-10",
+        courseName: "WIX1002",
+        attendanceUrl: "https://spectrum.um.edu.my/mod/attendance/view.php?id=10",
+        source: "manual"
+      }
+    ]);
+
+    const emptyAttHtml = await readFixture("attendance-empty.html");
+    fetchMock
+      // First /api/attendance call expires
+      .mockResolvedValueOnce(
+        new Response(null, { status: 303, headers: { location: "https://spectrum.um.edu.my/login/index.php" } })
+      )
+      // tool_mobile_get_autologin_key
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            key: "key-1",
+            autologinurl: "https://spectrum.um.edu.my/admin/tool/mobile/autologin.php"
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      // autologin endpoint sets fresh cookie
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 303,
+          headers: { "Set-Cookie": "MoodleSession=refreshed-cookie-1; Path=/; HttpOnly" }
+        })
+      )
+      // Retried attendance fetch succeeds
+      .mockResolvedValueOnce(new Response(emptyAttHtml, { status: 200 }));
+
+    const attRes = await fetch(`${baseUrl}/api/attendance`);
+    expect(attRes.status).toBe(200);
+    expect(await store.readSession()).toBe("refreshed-cookie-1");
+
+    // Now test runScheduledSessionKeepalive refreshing an expired cookie
+    const dashHtml = await readFixture("dashboard.html");
+    const keepFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(null, { status: 303, headers: { location: "https://spectrum.um.edu.my/login/index.php" } })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            key: "key-2",
+            autologinurl: "https://spectrum.um.edu.my/admin/tool/mobile/autologin.php"
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 303,
+          headers: { "Set-Cookie": "MoodleSession=refreshed-cookie-2; Path=/; HttpOnly" }
+        })
+      )
+      .mockResolvedValueOnce(new Response(dashHtml, { status: 200 }));
+
+    const keepalive = await runScheduledSessionKeepalive({
+      dataDir: tmpDir,
+      spectrumClient: createSpectrumClient(keepFetch)
+    });
+    expect(keepalive).toEqual({ ok: true, refreshed: true });
+    expect(await store.readSession()).toBe("refreshed-cookie-2");
   });
 });

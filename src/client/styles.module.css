@@ -2226,6 +2226,24 @@ span.statusChip:active {
   overscroll-behavior: none;
 }
 
+.remoteTypeBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  padding-bottom: calc(8px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--hairline);
+  background: var(--surface);
+  flex-shrink: 0;
+  touch-action: manipulation;
+}
+
+.remoteTypeInput {
+  flex: 1;
+  min-width: 0;
+  font-size: 16px;
+}
+
 /* Course updates grouped accordion */
 .updateGroups {
   display: flex;

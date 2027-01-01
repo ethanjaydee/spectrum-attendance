@@ -42,12 +42,12 @@ export function SessionBar({
           Session
         </h2>
         <div className={styles.statusInline}>
-          {status.mobileTokenConfigured && (
+          {status.autoRefreshReady && (
             <span
               className={`${styles.quietTag} ${styles.tagAccent}`}
               title="Auto-refreshes expired MoodleSession cookies"
             >
-              Mobile token
+              Auto-refresh
             </span>
           )}
           <span className={`${styles.statusChip} ${chipClass}`}>{chipLabel}</span>
@@ -56,9 +56,9 @@ export function SessionBar({
 
       <p className={styles.helperText}>
         {status.valid
-          ? status.mobileTokenConfigured
-            ? "Connected to SPeCTRUM. Mobile token auto-refreshes your session when needed."
-            : "Connected to SPeCTRUM."
+          ? status.autoRefreshReady
+            ? "Connected to SPeCTRUM. Auto-refresh is active."
+            : "Connected to SPeCTRUM. Disconnect and sign in once to enable auto-refresh."
           : "Session expired. Disconnect and sign in again to resume checks."}
       </p>
 

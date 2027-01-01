@@ -296,7 +296,12 @@ export function createSteelClient(deps: { fetchImpl?: typeof fetch; WebSocketImp
     async readSpectrumCookie(
       apiKey: string,
       rawSessionId: string
-    ): Promise<{ active: boolean; moodleSession: string | null }> {
+    ): Promise<{
+      active: boolean;
+      moodleSession: string | null;
+      launchTokenUrl?: string | null;
+      pageUrl?: string | null;
+    }> {
       const sessionId = validateSteelSessionId(rawSessionId);
       let res: Response;
       try {
@@ -322,24 +327,133 @@ export function createSteelClient(deps: { fetchImpl?: typeof fetch; WebSocketImp
         return { active: false, moodleSession: null };
       }
 
-      const cookiesRes = await runCdpCommands(
-        appendApiKey(data.websocketUrl, apiKey),
-        WebSocketImpl,
-        (send) => send("Storage.getCookies")
-      );
-      const cookies = Array.isArray(cookiesRes.cookies)
-        ? (cookiesRes.cookies as Array<{ name?: string; value?: string; domain?: string }>)
-        : [];
-      const match = cookies.find(
-        (c) =>
-          c.name === "MoodleSession" &&
-          typeof c.domain === "string" &&
-          c.domain.includes("spectrum.um.edu.my") &&
-          typeof c.value === "string" &&
-          c.value.length > 0
-      );
+      return runCdpCommands(appendApiKey(data.websocketUrl, apiKey), WebSocketImpl, async (send) => {
+        const cookiesRes = await send("Storage.getCookies");
+        const cookies = Array.isArray(cookiesRes.cookies)
+          ? (cookiesRes.cookies as Array<{ name?: string; value?: string; domain?: string }>)
+          : [];
+        const match = cookies.find(
+          (c) =>
+            c.name === "MoodleSession" &&
+            typeof c.domain === "string" &&
+            c.domain.includes("spectrum.um.edu.my") &&
+            typeof c.value === "string" &&
+            c.value.length > 0
+        );
+        const moodleSession = match?.value ?? null;
+        let launchTokenUrl: string | null = null;
+        let pageUrl: string | null = null;
+        if (moodleSession) {
+          try {
+            const targetsRes = await send("Target.getTargets");
+            const targetInfos = Array.isArray(targetsRes.targetInfos)
+              ? (targetsRes.targetInfos as Array<{ targetId?: string; type?: string }>)
+              : [];
+            const pageTarget = targetInfos.find((t) => t.type === "page" && t.targetId);
+            if (pageTarget?.targetId) {
+              const attached = await send("Target.attachToTarget", {
+                targetId: pageTarget.targetId,
+                flatten: true
+              });
+              const targetSessionId =
+                typeof attached.sessionId === "string" ? attached.sessionId : undefined;
+              if (targetSessionId) {
+                const evalRes = await send(
+                  "Runtime.evaluate",
+                  {
+                    expression:
+                      '(() => ({ pageUrl: location.href, launchTokenUrl: document.querySelector(\'a[href^="moodlemobile://token="]\')?.getAttribute(\'href\') || null }))()',
+                    returnByValue: true
+                  },
+                  targetSessionId
+                );
+                const val = (evalRes.result as { value?: { pageUrl?: unknown; launchTokenUrl?: unknown } } | undefined)
+                  ?.value;
+                if (typeof val?.pageUrl === "string") pageUrl = val.pageUrl;
+                if (typeof val?.launchTokenUrl === "string") launchTokenUrl = val.launchTokenUrl;
+              }
+            }
+          } catch {
+            // Best-effort token extraction; never fail the cookie read
+          }
+        }
 
-      return { active: true, moodleSession: match?.value ?? null };
+        return { active: true, moodleSession, launchTokenUrl, pageUrl };
+      });
+    },
+
+    async typeText(
+      apiKey: string,
+      rawSessionId: string,
+      text: string,
+      submit = false
+    ): Promise<{ active: boolean }> {
+      const sessionId = validateSteelSessionId(rawSessionId);
+      let res: Response;
+      try {
+        res = await fetchImpl(`${STEEL_API_ORIGIN}/v1/sessions/${sessionId}`, {
+          method: "GET",
+          headers: { "Steel-Api-Key": apiKey },
+          signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Network error";
+        throw new AppError("UPSTREAM_ERROR", `Steel session lookup failed: ${msg}`, 502);
+      }
+
+      if (res.status === 404) {
+        return { active: false };
+      }
+      if (!res.ok) {
+        throw new AppError("UPSTREAM_ERROR", `Steel returned HTTP ${res.status}`, 502);
+      }
+
+      const data = (await res.json()) as SteelSessionPayload;
+      if (data.status === "released" || data.status === "failed" || !data.websocketUrl) {
+        return { active: false };
+      }
+
+      await runCdpCommands(appendApiKey(data.websocketUrl, apiKey), WebSocketImpl, async (send) => {
+        const targetsRes = await send("Target.getTargets");
+        const targetInfos = Array.isArray(targetsRes.targetInfos)
+          ? (targetsRes.targetInfos as Array<{ targetId?: string; type?: string }>)
+          : [];
+        const pageTarget = targetInfos.find((t) => t.type === "page" && t.targetId);
+        if (!pageTarget?.targetId) return;
+        const attached = await send("Target.attachToTarget", {
+          targetId: pageTarget.targetId,
+          flatten: true
+        });
+        const targetSessionId = typeof attached.sessionId === "string" ? attached.sessionId : undefined;
+        if (!targetSessionId) return;
+        await send("Input.insertText", { text }, targetSessionId);
+        if (submit) {
+          await send(
+            "Input.dispatchKeyEvent",
+            {
+              type: "keyDown",
+              key: "Enter",
+              code: "Enter",
+              windowsVirtualKeyCode: 13,
+              nativeVirtualKeyCode: 13
+            },
+            targetSessionId
+          );
+          await send(
+            "Input.dispatchKeyEvent",
+            {
+              type: "keyUp",
+              key: "Enter",
+              code: "Enter",
+              windowsVirtualKeyCode: 13,
+              nativeVirtualKeyCode: 13
+            },
+            targetSessionId
+          );
+        }
+      });
+
+      return { active: true };
     },
 
     async readMayaSlots(

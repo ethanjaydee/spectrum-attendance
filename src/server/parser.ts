@@ -552,7 +552,7 @@ export function filterCoursesByMaya(
 export function parseMobileLaunchToken(
   locationOrHtml: string
 ): { mobileToken: string; privateToken?: string } | null {
-  const match = /moodlemobile:\/\/token=([A-Za-z0-9+/=_-]+)/i.exec(locationOrHtml);
+  const match = /moodlemobile:\/\/token=([A-Za-z0-9+/=_%-]+)/i.exec(locationOrHtml);
   if (!match?.[1]) return null;
   let decoded: string;
   try {

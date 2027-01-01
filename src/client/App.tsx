@@ -43,7 +43,8 @@ import {
   submitAttendance,
   syncCourses,
   syncTimetableFromSpectrum,
-  testWebhook
+  testWebhook,
+  typeRemoteLogin
 } from "./api";
 import { AttendanceList } from "./components/AttendanceList";
 import { AutoAttendPanel } from "./components/AutoAttendPanel";
@@ -75,6 +76,9 @@ export function App() {
     (RemoteLoginStartResponse & { target: "spectrum" | "maya" }) | null
   >(null);
   const [remoteBusy, setRemoteBusy] = useState(false);
+  const [remoteTypeValue, setRemoteTypeValue] = useState("");
+  const [remoteTypeSecret, setRemoteTypeSecret] = useState(true);
+  const [remoteTypeBusy, setRemoteTypeBusy] = useState(false);
   const [auth, setAuth] = useState<AuthStatus>({ authRequired: false, authenticated: true });
   const [authLoaded, setAuthLoaded] = useState(false);
   const [secretInput, setSecretInput] = useState("");
@@ -337,9 +341,35 @@ export function App() {
   async function handleCancelRemoteLogin(): Promise<void> {
     const current = remoteSession;
     setRemoteSession(null);
+    setRemoteTypeValue("");
     if (current) {
       await cancelRemoteLogin(current.sessionId);
     }
+  }
+
+  async function handleRemoteType(e: FormEvent): Promise<void> {
+    e.preventDefault();
+    if (!remoteSession || !remoteTypeValue) return;
+    setRemoteTypeBusy(true);
+    const res = await typeRemoteLogin(remoteSession.sessionId, remoteTypeValue);
+    setRemoteTypeBusy(false);
+    if (!res.ok) {
+      if (res.error.code === "UNAUTHORIZED") {
+        setAuth({ authRequired: true, authenticated: false });
+        setRemoteSession(null);
+        setRemoteTypeValue("");
+      }
+      return;
+    }
+    if (res.data.status === "expired") {
+      setRemoteSession(null);
+      setRemoteTypeValue("");
+      const msg = "Remote browser session timed out. Click Sign in to try again.";
+      if (remoteSession.target === "maya") setMayaError(msg);
+      else setSessionError(msg);
+      return;
+    }
+    setRemoteTypeValue("");
   }
 
   async function handleClearSession(): Promise<void> {
@@ -721,7 +751,10 @@ export function App() {
   }, [waitingForLogin, sessionReady, session.configured]);
 
   useEffect(() => {
-    if (!remoteSession) return;
+    if (!remoteSession) {
+      setRemoteTypeValue("");
+      return;
+    }
     const prevHtmlOverflow = document.documentElement.style.overflow;
     const prevBodyOverflow = document.body.style.overflow;
     const prevHtmlOverscroll = document.documentElement.style.overscrollBehavior;
@@ -747,7 +780,10 @@ export function App() {
   }, [remoteSession]);
 
   useEffect(() => {
-    if (!remoteSession) return;
+    if (!remoteSession) {
+      setRemoteTypeValue("");
+      return;
+    }
     let cancelled = false;
     const timer = window.setInterval(() => {
       void (async () => {
@@ -902,6 +938,9 @@ export function App() {
                   id="desk-secret-input"
                   type="password"
                   autoComplete="current-password"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
                   placeholder="Enter access secret"
                   value={secretInput}
                   onChange={(e) => setSecretInput(e.target.value)}
@@ -1221,6 +1260,39 @@ export function App() {
               allow="clipboard-read; clipboard-write"
               className={styles.remoteIframe}
             />
+            <form onSubmit={(e) => void handleRemoteType(e)} className={styles.remoteTypeBar}>
+              <button
+                type="button"
+                aria-pressed={remoteTypeSecret}
+                onClick={() => setRemoteTypeSecret((prev) => !prev)}
+                className={styles.buttonSecondary}
+              >
+                {remoteTypeSecret ? "Password" : "Text"}
+              </button>
+              <input
+                type={remoteTypeSecret ? "password" : "text"}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                placeholder={
+                  remoteTypeSecret
+                    ? "Tap field above, then type password"
+                    : "Tap field above, then type text"
+                }
+                value={remoteTypeValue}
+                onChange={(e) => setRemoteTypeValue(e.target.value)}
+                disabled={remoteTypeBusy}
+                className={`${styles.input} ${styles.remoteTypeInput}`}
+              />
+              <button
+                type="submit"
+                disabled={remoteTypeBusy || !remoteTypeValue}
+                className={styles.buttonPrimary}
+              >
+                Send
+              </button>
+            </form>
           </div>
         </div>
       )}

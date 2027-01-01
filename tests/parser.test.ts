@@ -512,4 +512,15 @@ describe("parser", () => {
     const filtered = filterTasksByOccMap(tasks, occMap);
     expect(filtered.map((t) => t.id)).toEqual(["1", "2", "5"]);
   });
+
+  it("parses URL-encoded base64 moodlemobile launch tokens including privateToken", () => {
+    const rawPayload = "sitehash:::mobile-tok-123:::priv+tok/456=";
+    const encoded = encodeURIComponent(Buffer.from(rawPayload, "utf8").toString("base64"));
+    expect(encoded).toContain("%");
+    const parsed = parseMobileLaunchToken(`moodlemobile://token=${encoded}`);
+    expect(parsed).toEqual({
+      mobileToken: "mobile-tok-123",
+      privateToken: "priv+tok/456="
+    });
+  });
 });

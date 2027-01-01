@@ -206,3 +206,14 @@ export function cancelRemoteLogin(sessionId: string): Promise<ApiResponse<{ rele
     body: JSON.stringify({ sessionId })
   });
 }
+
+export function typeRemoteLogin(
+  sessionId: string,
+  text: string,
+  submit = false
+): Promise<ApiResponse<{ status: "sent" | "expired" }>> {
+  return request<{ status: "sent" | "expired" }>("/api/remote-login/type", {
+    method: "POST",
+    body: JSON.stringify({ sessionId, text, ...(submit ? { submit: true } : {}) })
+  });
+}

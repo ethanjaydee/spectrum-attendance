@@ -55,6 +55,7 @@ import {
   parseEnrolledCourses,
   parseFolderFiles,
   parseForumDiscussions,
+  parseMobileLaunchToken,
   parseSubmissionForm,
   parseSubmissionResult,
   parseUpcomingTasks
@@ -88,6 +89,28 @@ async function tryRefreshSession(store: Store, spectrum: SpectrumClient): Promis
     userId: auth.userId
   });
   return fresh;
+}
+
+async function withSessionRefresh<T>(
+  store: Store,
+  spectrum: SpectrumClient,
+  fn: (token: string) => Promise<T>
+): Promise<T> {
+  let token = await store.readSession();
+  if (!token) {
+    token = await tryRefreshSession(store, spectrum);
+  }
+  token = requireToken(token);
+  try {
+    return await fn(token);
+  } catch (err) {
+    if (err instanceof AppError && err.code === "SESSION_EXPIRED") {
+      const refreshed = await tryRefreshSession(store, spectrum);
+      if (!refreshed) throw err;
+      return fn(refreshed);
+    }
+    throw err;
+  }
 }
 
 async function extractTimetableFromCourses(
@@ -1074,7 +1097,39 @@ function createNotificationRunner(options: ServerOptions = {}) {
     };
   }
 
-  return { store, spectrum, webhookFetch, scanOpenAttendance, runNotificationCheck, runCourseUpdatesCheck };
+  async function runSessionKeepalive(): Promise<{ ok: boolean; refreshed: boolean }> {
+    let token = await store.readSession();
+    if (!token) {
+      const refreshed = await tryRefreshSession(store, spectrum);
+      return { ok: Boolean(refreshed), refreshed: Boolean(refreshed) };
+    }
+    try {
+      await spectrum.verifySession(token);
+      return { ok: true, refreshed: false };
+    } catch (err) {
+      if (err instanceof AppError && err.code === "SESSION_EXPIRED") {
+        const refreshed = await tryRefreshSession(store, spectrum);
+        return { ok: Boolean(refreshed), refreshed: Boolean(refreshed) };
+      }
+      throw err;
+    }
+  }
+
+  return {
+    store,
+    spectrum,
+    webhookFetch,
+    scanOpenAttendance,
+    runNotificationCheck,
+    runCourseUpdatesCheck,
+    runSessionKeepalive
+  };
+}
+
+export async function runScheduledSessionKeepalive(
+  options: ServerOptions = {}
+): Promise<{ ok: boolean; refreshed: boolean }> {
+  return createNotificationRunner(options).runSessionKeepalive();
 }
 
 export async function runScheduledNotificationCheck(options: ServerOptions = {}): Promise<NotifyCheckResponse> {
@@ -1291,7 +1346,10 @@ export function createRequestHandler(options: ServerOptions = {}) {
           configured: true,
           valid: true,
           checkedAt,
-          mobileTokenConfigured: Boolean(mobile?.mobileToken)
+          mobileTokenConfigured: Boolean(mobile?.mobileToken),
+          autoRefreshReady: Boolean(
+            mobile?.mobileToken && mobile?.privateToken && typeof mobile?.userId === "number"
+          )
         });
         return;
       }
@@ -1321,8 +1379,11 @@ export function createRequestHandler(options: ServerOptions = {}) {
           target?: unknown;
           isMobile?: unknown;
         };
+        const passport = crypto.randomBytes(16).toString("hex");
         const initialUrl =
-          body?.target === "maya" ? "https://maya.um.edu.my/" : "https://spectrum.um.edu.my/my/";
+          body?.target === "maya"
+            ? "https://maya.um.edu.my/"
+            : `https://spectrum.um.edu.my/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=${passport}&confirmed=1`;
         const isMobile = body?.isMobile === true;
         const started = isMobile
           ? await steel.startSession(apiKey, initialUrl, { isMobile: true })
@@ -1375,12 +1436,61 @@ export function createRequestHandler(options: ServerOptions = {}) {
         }
         const body = (await readJsonBody(req)) as { sessionId?: unknown };
         const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
-        const { active, moodleSession } = await steel.readSpectrumCookie(apiKey, sessionId);
+        const { active, moodleSession, launchTokenUrl, pageUrl } = await steel.readSpectrumCookie(
+          apiKey,
+          sessionId
+        );
         if (!active) {
           sendOk<RemoteLoginPollResponse>(res, { status: "expired" });
           return;
         }
         if (moodleSession) {
+          if (launchTokenUrl) {
+            const parsed = parseMobileLaunchToken(launchTokenUrl);
+            if (parsed) {
+              let userId: number | undefined;
+              try {
+                const info = (await spectrum.callMobileWs(
+                  parsed.mobileToken,
+                  "core_webservice_get_site_info"
+                )) as { userid?: number } | null;
+                if (typeof info?.userid === "number") userId = info.userid;
+              } catch {
+                // save token even if site info lookup fails
+              }
+              const checkedAt = await store.writeSession(moodleSession, {
+                mobileToken: parsed.mobileToken,
+                privateToken: parsed.privateToken,
+                userId
+              });
+              const state = await store.readNotifyState();
+              state.expiryAlertedAt = null;
+              await store.writeNotifyState(state);
+              await steel.releaseSession(apiKey, sessionId).catch(() => undefined);
+              sendOk<RemoteLoginPollResponse>(res, {
+                status: "connected",
+                session: {
+                  configured: true,
+                  valid: true,
+                  checkedAt,
+                  mobileTokenConfigured: true,
+                  autoRefreshReady: Boolean(
+                    parsed.mobileToken && parsed.privateToken && typeof userId === "number"
+                  )
+                }
+              });
+              return;
+            }
+          } else if (
+            pageUrl &&
+            /login\/index\.php|login\.microsoftonline\.com|\/auth\/|oauth2callback\.php|\/admin\/tool\/mobile\/launch\.php/i.test(
+              pageUrl
+            )
+          ) {
+            sendOk<RemoteLoginPollResponse>(res, { status: "pending" });
+            return;
+          }
+
           try {
             await spectrum.verifySession(moodleSession);
             const mobile = await spectrum.exchangeMobileToken(moodleSession).catch(() => null);
@@ -1395,7 +1505,10 @@ export function createRequestHandler(options: ServerOptions = {}) {
                 configured: true,
                 valid: true,
                 checkedAt,
-                mobileTokenConfigured: Boolean(mobile?.mobileToken)
+                mobileTokenConfigured: Boolean(mobile?.mobileToken),
+                autoRefreshReady: Boolean(
+                  mobile?.mobileToken && mobile?.privateToken && typeof mobile?.userId === "number"
+                )
               }
             });
             return;
@@ -1408,6 +1521,34 @@ export function createRequestHandler(options: ServerOptions = {}) {
           }
         }
         sendOk<RemoteLoginPollResponse>(res, { status: "pending" });
+        return;
+      }
+
+      if (pathname === "/api/remote-login/type" && method === "POST") {
+        const apiKey = process.env.STEEL_API_KEY?.trim() ?? "";
+        if (!apiKey) {
+          throw new AppError(
+            "VALIDATION_ERROR",
+            "Remote sign-in is not configured (missing STEEL_API_KEY)",
+            503
+          );
+        }
+        const body = (await readJsonBody(req)) as {
+          sessionId?: unknown;
+          text?: unknown;
+          submit?: unknown;
+        };
+        const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+        const text = typeof body.text === "string" ? body.text : "";
+        if (!text || text.length > 512) {
+          throw new AppError(
+            "VALIDATION_ERROR",
+            "text must be a non-empty string up to 512 characters",
+            400
+          );
+        }
+        const { active } = await steel.typeText(apiKey, sessionId, text, body.submit === true);
+        sendOk<{ status: "sent" | "expired" }>(res, { status: active ? "sent" : "expired" });
         return;
       }
 
@@ -1501,7 +1642,8 @@ export function createRequestHandler(options: ServerOptions = {}) {
       }
 
       if (pathname === "/api/auto-attend/run" && method === "POST") {
-        requireToken(await store.readSession());
+        const token = (await store.readSession()) ?? (await tryRefreshSession(store, spectrum));
+        requireToken(token);
         const summary = await runNotificationCheck({ forceAutoAttend: true });
         sendOk<NotifyCheckResponse>(res, summary);
         return;
@@ -1546,253 +1688,262 @@ export function createRequestHandler(options: ServerOptions = {}) {
       }
 
       if (pathname === "/api/courses/sync" && method === "POST") {
-        const token = requireToken(await store.readSession());
-        const warnings: string[] = [];
-        const { sesskey, html } = await spectrum.fetchDashboard(token);
+        const responseData = await withSessionRefresh(store, spectrum, async (token) => {
+          const warnings: string[] = [];
+          const { sesskey, html } = await spectrum.fetchDashboard(token);
 
-        const courseMap = new Map<string, { courseName: string; courseUrl: string }>();
-        for (const course of parseEnrolledCourses(html)) {
-          courseMap.set(course.courseUrl, course);
-        }
-
-        if (sesskey) {
-          try {
-            const ajaxJson = await spectrum.fetchEnrolledCoursesAjax(token, sesskey);
-            for (const course of parseEnrolledCourses(ajaxJson)) {
-              courseMap.set(course.courseUrl, course);
-            }
-          } catch (err) {
-            if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
-            warnings.push(
-              err instanceof Error ? `Course AJAX sync failed: ${err.message}` : "Course AJAX sync failed"
-            );
+          const courseMap = new Map<string, { courseName: string; courseUrl: string }>();
+          for (const course of parseEnrolledCourses(html)) {
+            courseMap.set(course.courseUrl, course);
           }
-        }
 
-        const discoveredCourses = [...courseMap.values()];
-        if (discoveredCourses.length === 0) {
-          throw new AppError(
-            "PARSE_ERROR",
-            "No enrolled courses found on SPeCTRUM dashboard. Use manual course URLs as fallback.",
-            502
-          );
-        }
-
-        const scanned = await mapWithConcurrency(discoveredCourses, UPSTREAM_CONCURRENCY, async (course) => {
-          try {
-            const courseHtml = await spectrum.fetchCoursePage(token, course.courseUrl);
-            const links = parseCourseAttendanceLinks(courseHtml, course);
-            if (links.length > 0) return links;
+          if (sesskey) {
             try {
-              const indexHtml = await spectrum.fetchCourseAttendanceIndex(token, course.courseUrl);
-              return parseCourseAttendanceLinks(indexHtml, course);
+              const ajaxJson = await spectrum.fetchEnrolledCoursesAjax(token, sesskey);
+              for (const course of parseEnrolledCourses(ajaxJson)) {
+                courseMap.set(course.courseUrl, course);
+              }
             } catch (err) {
               if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
-              return links;
-            }
-          } catch (err) {
-            if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
-            warnings.push(`Skipped ${course.courseName}: ${err instanceof Error ? err.message : "parse error"}`);
-            return [] as CourseEntry[];
-          }
-        });
-
-        const existing = await store.readCourses();
-        const manualEntries = existing.filter((c) => c.source === "manual");
-        const manualUrls = new Set(manualEntries.map((c) => c.attendanceUrl));
-        const syncedMap = new Map<string, CourseEntry>();
-
-        for (const entry of scanned.flat()) {
-          if (!manualUrls.has(entry.attendanceUrl)) {
-            syncedMap.set(entry.attendanceUrl, entry);
-          }
-        }
-
-        const maya = await store.readMaya();
-        const occByCourse = new Map<string, Set<string>>();
-        const detectedOccs: Record<string, string[]> = {};
-
-        for (const slot of maya.slots) {
-          const code = slot.courseCode.trim().toUpperCase();
-          if (!code) continue;
-          let set = occByCourse.get(code);
-          if (!set) {
-            set = new Set<string>();
-            occByCourse.set(code, set);
-          }
-          const normOcc = normalizeOcc(slot.occ);
-          if (normOcc) set.add(normOcc);
-        }
-
-        const auth = await store.readSessionAuth();
-        if (auth?.mobileToken && typeof auth.userId === "number") {
-          const courseIdMap = new Map<number, string>();
-          for (const c of discoveredCourses) {
-            try {
-              const cid = Number(new URL(c.courseUrl).searchParams.get("id"));
-              const code = extractCourseCode(c.courseName);
-              if (Number.isInteger(cid) && cid > 0 && code) {
-                courseIdMap.set(cid, code);
-              }
-            } catch {
-              // skip invalid courseUrl
+              warnings.push(
+                err instanceof Error ? `Course AJAX sync failed: ${err.message}` : "Course AJAX sync failed"
+              );
             }
           }
-          if (courseIdMap.size > 0) {
-            const groupsByCourse = await spectrum.fetchUserCourseGroups(
-              auth.mobileToken,
-              auth.userId,
-              [...courseIdMap.keys()]
+
+          const discoveredCourses = [...courseMap.values()];
+          if (discoveredCourses.length === 0) {
+            throw new AppError(
+              "PARSE_ERROR",
+              "No enrolled courses found on SPeCTRUM dashboard. Use manual course URLs as fallback.",
+              502
             );
-            for (const [cid, groupNames] of groupsByCourse.entries()) {
-              const code = courseIdMap.get(cid);
-              if (!code) continue;
-              const occs = extractOccsFromGroupNames(groupNames);
-              if (occs.length > 0) {
-                detectedOccs[code] = occs;
-                let set = occByCourse.get(code);
-                if (!set) {
-                  set = new Set<string>();
-                  occByCourse.set(code, set);
+          }
+
+          const scanned = await mapWithConcurrency(discoveredCourses, UPSTREAM_CONCURRENCY, async (course) => {
+            try {
+              const courseHtml = await spectrum.fetchCoursePage(token, course.courseUrl);
+              const links = parseCourseAttendanceLinks(courseHtml, course);
+              if (links.length > 0) return links;
+              try {
+                const indexHtml = await spectrum.fetchCourseAttendanceIndex(token, course.courseUrl);
+                return parseCourseAttendanceLinks(indexHtml, course);
+              } catch (err) {
+                if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
+                return links;
+              }
+            } catch (err) {
+              if (err instanceof AppError && err.code === "SESSION_EXPIRED") throw err;
+              warnings.push(`Skipped ${course.courseName}: ${err instanceof Error ? err.message : "parse error"}`);
+              return [] as CourseEntry[];
+            }
+          });
+
+          const existing = await store.readCourses();
+          const manualEntries = existing.filter((c) => c.source === "manual");
+          const manualUrls = new Set(manualEntries.map((c) => c.attendanceUrl));
+          const syncedMap = new Map<string, CourseEntry>();
+
+          for (const entry of scanned.flat()) {
+            if (!manualUrls.has(entry.attendanceUrl)) {
+              syncedMap.set(entry.attendanceUrl, entry);
+            }
+          }
+
+          const maya = await store.readMaya();
+          const occByCourse = new Map<string, Set<string>>();
+          const detectedOccs: Record<string, string[]> = {};
+
+          for (const slot of maya.slots) {
+            const code = slot.courseCode.trim().toUpperCase();
+            if (!code) continue;
+            let set = occByCourse.get(code);
+            if (!set) {
+              set = new Set<string>();
+              occByCourse.set(code, set);
+            }
+            const normOcc = normalizeOcc(slot.occ);
+            if (normOcc) set.add(normOcc);
+          }
+
+          const auth = await store.readSessionAuth();
+          if (auth?.mobileToken && typeof auth.userId === "number") {
+            const courseIdMap = new Map<number, string>();
+            for (const c of discoveredCourses) {
+              try {
+                const cid = Number(new URL(c.courseUrl).searchParams.get("id"));
+                const code = extractCourseCode(c.courseName);
+                if (Number.isInteger(cid) && cid > 0 && code) {
+                  courseIdMap.set(cid, code);
                 }
-                for (const o of occs) set.add(o);
+              } catch {
+                // skip invalid courseUrl
+              }
+            }
+            if (courseIdMap.size > 0) {
+              const groupsByCourse = await spectrum.fetchUserCourseGroups(
+                auth.mobileToken,
+                auth.userId,
+                [...courseIdMap.keys()]
+              );
+              for (const [cid, groupNames] of groupsByCourse.entries()) {
+                const code = courseIdMap.get(cid);
+                if (!code) continue;
+                const occs = extractOccsFromGroupNames(groupNames);
+                if (occs.length > 0) {
+                  detectedOccs[code] = occs;
+                  let set = occByCourse.get(code);
+                  if (!set) {
+                    set = new Set<string>();
+                    occByCourse.set(code, set);
+                  }
+                  for (const o of occs) set.add(o);
+                }
               }
             }
           }
-        }
 
-        const { kept, filteredOut } = filterCoursesByOccMap([...syncedMap.values()], occByCourse);
+          const { kept, filteredOut } = filterCoursesByOccMap([...syncedMap.values()], occByCourse);
 
-        const merged = [...manualEntries, ...kept];
-        await store.writeCourses(merged);
+          const merged = [...manualEntries, ...kept];
+          await store.writeCourses(merged);
 
-        const scheduleSlots = await extractTimetableFromCourses(spectrum, token, merged, occByCourse);
-        if (scheduleSlots.length > 0) {
-          await store.writeMaya({ slots: scheduleSlots, syncedAt: new Date().toISOString() });
-        }
+          const scheduleSlots = await extractTimetableFromCourses(spectrum, token, merged, occByCourse);
+          if (scheduleSlots.length > 0) {
+            await store.writeMaya({ slots: scheduleSlots, syncedAt: new Date().toISOString() });
+          }
 
-        sendOk<SyncCoursesResponse>(res, {
-          courses: merged,
-          warnings,
-          filteredOut,
-          ...(Object.keys(detectedOccs).length > 0 ? { detectedOccs } : {})
+          return {
+            courses: merged,
+            warnings,
+            filteredOut,
+            ...(Object.keys(detectedOccs).length > 0 ? { detectedOccs } : {})
+          };
         });
+
+        sendOk<SyncCoursesResponse>(res, responseData);
         return;
       }
 
       if (pathname === "/api/timetable/sync" && method === "POST") {
-        const token = requireToken(await store.readSession());
-        const courses = await store.readCourses();
-        const occByCourse = new Map<string, Set<string>>();
+        const timetable = await withSessionRefresh(store, spectrum, async (token) => {
+          const courses = await store.readCourses();
+          const occByCourse = new Map<string, Set<string>>();
 
-        const auth = await store.readSessionAuth();
-        if (auth?.mobileToken && typeof auth.userId === "number") {
-          const courseIdMap = new Map<number, string>();
-          for (const c of courses) {
-            if (!c.courseUrl) continue;
-            try {
-              const cid = Number(new URL(c.courseUrl).searchParams.get("id"));
-              const code = extractCourseCode(c.courseName);
-              if (Number.isInteger(cid) && cid > 0 && code) courseIdMap.set(cid, code);
-            } catch {
-              // ignore invalid courseUrl
+          const auth = await store.readSessionAuth();
+          if (auth?.mobileToken && typeof auth.userId === "number") {
+            const courseIdMap = new Map<number, string>();
+            for (const c of courses) {
+              if (!c.courseUrl) continue;
+              try {
+                const cid = Number(new URL(c.courseUrl).searchParams.get("id"));
+                const code = extractCourseCode(c.courseName);
+                if (Number.isInteger(cid) && cid > 0 && code) courseIdMap.set(cid, code);
+              } catch {
+                // ignore invalid courseUrl
+              }
+            }
+            if (courseIdMap.size > 0) {
+              const groupsByCourse = await spectrum.fetchUserCourseGroups(
+                auth.mobileToken,
+                auth.userId,
+                [...courseIdMap.keys()]
+              );
+              for (const [cid, groupNames] of groupsByCourse.entries()) {
+                const code = courseIdMap.get(cid);
+                if (!code) continue;
+                const occs = extractOccsFromGroupNames(groupNames);
+                if (occs.length > 0) occByCourse.set(code, new Set(occs));
+              }
             }
           }
-          if (courseIdMap.size > 0) {
-            const groupsByCourse = await spectrum.fetchUserCourseGroups(
-              auth.mobileToken,
-              auth.userId,
-              [...courseIdMap.keys()]
-            );
-            for (const [cid, groupNames] of groupsByCourse.entries()) {
-              const code = courseIdMap.get(cid);
-              if (!code) continue;
-              const occs = extractOccsFromGroupNames(groupNames);
-              if (occs.length > 0) occByCourse.set(code, new Set(occs));
-            }
-          }
-        }
 
-        const slots = await extractTimetableFromCourses(spectrum, token, courses, occByCourse);
-        const timetable: MayaTimetable = { slots, syncedAt: new Date().toISOString() };
-        await store.writeMaya(timetable);
+          const slots = await extractTimetableFromCourses(spectrum, token, courses, occByCourse);
+          const next: MayaTimetable = { slots, syncedAt: new Date().toISOString() };
+          await store.writeMaya(next);
+          return next;
+        });
         sendOk<MayaTimetable>(res, timetable);
         return;
       }
 
       if (pathname === "/api/attendance" && method === "GET") {
-        const token = requireToken(await store.readSession());
-        const courses = await store.readCourses();
-        const checkedAt = new Date().toISOString();
-        const results = await scanOpenAttendance(token, courses, checkedAt);
-        sendOk<AttendanceCheckResponse>(res, { results, checkedAt });
+        const responseData = await withSessionRefresh(store, spectrum, async (token) => {
+          const courses = await store.readCourses();
+          const checkedAt = new Date().toISOString();
+          const results = await scanOpenAttendance(token, courses, checkedAt);
+          return { results, checkedAt };
+        });
+        sendOk<AttendanceCheckResponse>(res, responseData);
         return;
       }
 
       if (pathname === "/api/tasks" && method === "GET") {
-        const token = requireToken(await store.readSession());
-        const { sesskey } = await spectrum.fetchDashboard(token);
-        if (!sesskey) {
-          throw new AppError("PARSE_ERROR", "Could not read SPeCTRUM session key for timeline", 502);
-        }
-        const ajaxJson = await spectrum.fetchUpcomingTasksAjax(token, sesskey);
-        const rawTasks = parseUpcomingTasks(ajaxJson);
-
-        const occByCourse = new Map<string, Set<string>>();
-        const addOccs = (code: string | null, occs: string[]) => {
-          if (!code || occs.length === 0) return;
-          let set = occByCourse.get(code);
-          if (!set) {
-            set = new Set<string>();
-            occByCourse.set(code, set);
+        const responseData = await withSessionRefresh(store, spectrum, async (token) => {
+          const { sesskey } = await spectrum.fetchDashboard(token);
+          if (!sesskey) {
+            throw new AppError("PARSE_ERROR", "Could not read SPeCTRUM session key for timeline", 502);
           }
-          for (const occ of occs) {
-            const norm = normalizeOcc(occ);
-            if (norm && norm !== "ALL") set.add(norm);
+          const ajaxJson = await spectrum.fetchUpcomingTasksAjax(token, sesskey);
+          const rawTasks = parseUpcomingTasks(ajaxJson);
+
+          const occByCourse = new Map<string, Set<string>>();
+          const addOccs = (code: string | null, occs: string[]) => {
+            if (!code || occs.length === 0) return;
+            let set = occByCourse.get(code);
+            if (!set) {
+              set = new Set<string>();
+              occByCourse.set(code, set);
+            }
+            for (const occ of occs) {
+              const norm = normalizeOcc(occ);
+              if (norm && norm !== "ALL") set.add(norm);
+            }
+          };
+
+          const [maya, savedCourses, auth] = await Promise.all([
+            store.readMaya(),
+            store.readCourses(),
+            store.readSessionAuth()
+          ]);
+          for (const slot of maya.slots) {
+            addOccs(slot.courseCode.trim().toUpperCase(), [slot.occ]);
           }
-        };
+          for (const c of savedCourses) {
+            addOccs(extractCourseCode(c.courseName), extractOccTokens(c.courseName));
+          }
 
-        const [maya, savedCourses, auth] = await Promise.all([
-          store.readMaya(),
-          store.readCourses(),
-          store.readSessionAuth()
-        ]);
-        for (const slot of maya.slots) {
-          addOccs(slot.courseCode.trim().toUpperCase(), [slot.occ]);
-        }
-        for (const c of savedCourses) {
-          addOccs(extractCourseCode(c.courseName), extractOccTokens(c.courseName));
-        }
-
-        if (auth?.mobileToken && typeof auth.userId === "number") {
-          const missingCourseIds = new Map<number, string>();
-          for (const t of rawTasks) {
-            if (!t.courseUrl) continue;
-            const code = extractCourseCode(t.courseName) ?? extractCourseCode(t.name);
-            if (!code || (occByCourse.get(code)?.size ?? 0) > 0) continue;
-            try {
-              const cid = Number(new URL(t.courseUrl).searchParams.get("id"));
-              if (Number.isInteger(cid) && cid > 0) missingCourseIds.set(cid, code);
-            } catch {
-              // ignore invalid courseUrl
+          if (auth?.mobileToken && typeof auth.userId === "number") {
+            const missingCourseIds = new Map<number, string>();
+            for (const t of rawTasks) {
+              if (!t.courseUrl) continue;
+              const code = extractCourseCode(t.courseName) ?? extractCourseCode(t.name);
+              if (!code || (occByCourse.get(code)?.size ?? 0) > 0) continue;
+              try {
+                const cid = Number(new URL(t.courseUrl).searchParams.get("id"));
+                if (Number.isInteger(cid) && cid > 0) missingCourseIds.set(cid, code);
+              } catch {
+                // ignore invalid courseUrl
+              }
+            }
+            if (missingCourseIds.size > 0) {
+              const groupsByCourse = await spectrum.fetchUserCourseGroups(
+                auth.mobileToken,
+                auth.userId,
+                [...missingCourseIds.keys()]
+              );
+              for (const [cid, groupNames] of groupsByCourse.entries()) {
+                addOccs(missingCourseIds.get(cid) ?? null, extractOccsFromGroupNames(groupNames));
+              }
             }
           }
-          if (missingCourseIds.size > 0) {
-            const groupsByCourse = await spectrum.fetchUserCourseGroups(
-              auth.mobileToken,
-              auth.userId,
-              [...missingCourseIds.keys()]
-            );
-            for (const [cid, groupNames] of groupsByCourse.entries()) {
-              addOccs(missingCourseIds.get(cid) ?? null, extractOccsFromGroupNames(groupNames));
-            }
-          }
-        }
 
-        sendOk<TasksResponse>(res, {
-          tasks: filterTasksByOccMap(rawTasks, occByCourse),
-          fetchedAt: new Date().toISOString()
+          return {
+            tasks: filterTasksByOccMap(rawTasks, occByCourse),
+            fetchedAt: new Date().toISOString()
+          };
         });
+        sendOk<TasksResponse>(res, responseData);
         return;
       }
 
@@ -1814,13 +1965,14 @@ export function createRequestHandler(options: ServerOptions = {}) {
       }
 
       if (pathname === "/api/attendance/submit" && method === "POST") {
-        const token = requireToken(await store.readSession());
         const body = (await readJsonBody(req)) as Partial<SubmitAttendanceRequest>;
-        const outcome = await submitAttendanceSession(spectrum, token, {
-          submitUrl: typeof body.submitUrl === "string" ? body.submitUrl : "",
-          statusId: typeof body.statusId === "string" ? body.statusId : "",
-          password: typeof body.password === "string" ? body.password : ""
-        });
+        const outcome = await withSessionRefresh(store, spectrum, (token) =>
+          submitAttendanceSession(spectrum, token, {
+            submitUrl: typeof body.submitUrl === "string" ? body.submitUrl : "",
+            statusId: typeof body.statusId === "string" ? body.statusId : "",
+            password: typeof body.password === "string" ? body.password : ""
+          })
+        );
         sendOk<SubmitAttendanceResponse>(res, outcome);
         return;
       }
